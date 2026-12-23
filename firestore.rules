@@ -1,0 +1,275 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Global hardened helper primitives
+    // ------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isChiefAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'editormanoj9988@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        isChiefAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidFaculty(f) {
+      return f is string && f in ['BSc.CSIT', 'BCA', 'BBA', 'BIM', 'BBS', 'B.Ed', 'All Faculties'];
+    }
+
+    function isValidStudentFaculty(f) {
+      return f is string && f in ['BSc.CSIT', 'BCA', 'BBA', 'BIM', 'BBS', 'B.Ed'];
+    }
+
+    function isHex64(s) {
+      return s is string && s.size() == 64 && s.matches('^[a-f0-9]{64}$');
+    }
+
+    // ------------------------------------------------------------------
+    // Entity validation blueprints (called on both create and update)
+    // ------------------------------------------------------------------
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['email', 'displayName', 'role', 'createdAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'role', 'createdAt'])
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120
+        && data.role in ['chief', 'officer']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPoll(data) {
+      return data.keys().hasAll([
+          'title', 'faculty', 'position', 'description', 'status',
+          'startDate', 'endDate', 'candidates', 'totalVotes',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title', 'faculty', 'position', 'description', 'status',
+          'startDate', 'endDate', 'candidates', 'totalVotes',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 120
+        && isValidFaculty(data.faculty)
+        && data.position is string && data.position.size() >= 2 && data.position.size() <= 80
+        && data.description is string && data.description.size() <= 500
+        && data.status in ['draft', 'open', 'closed']
+        && data.startDate is string && data.startDate.size() <= 40
+        && data.endDate is string && data.endDate.size() <= 40
+        && data.candidates is list && data.candidates.size() <= 10
+        && (data.candidates.size() == 0 || data.candidates[0] is map)
+        && data.totalVotes is int && data.totalVotes >= 0 && data.totalVotes <= 100000
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoter(data) {
+      return data.keys().hasAll([
+          'voterCode', 'fullName', 'collegeEmail', 'faculty', 'rollNo',
+          'semester', 'passwordHash', 'status', 'faceEnrolled',
+          'faceDescriptorHash', 'votedPollIds', 'ownerUid',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'voterCode', 'fullName', 'collegeEmail', 'faculty', 'rollNo',
+          'semester', 'passwordHash', 'status', 'faceEnrolled',
+          'faceDescriptorHash', 'votedPollIds', 'ownerUid',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.voterCode is string && data.voterCode.size() >= 4 && data.voterCode.size() <= 32
+        && data.voterCode.matches('^[A-Z0-9\\-]+$')
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.collegeEmail is string && data.collegeEmail.size() >= 5 && data.collegeEmail.size() <= 160
+        && isValidStudentFaculty(data.faculty)
+        && data.rollNo is string && data.rollNo.size() >= 1 && data.rollNo.size() <= 32
+        && data.semester is string && data.semester.size() >= 1 && data.semester.size() <= 24
+        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 256
+        && data.status in ['active', 'suspended']
+        && data.faceEnrolled is bool
+        && data.faceDescriptorHash is string && data.faceDescriptorHash.size() <= 128
+        && data.votedPollIds is list && data.votedPollIds.size() <= 20
+        && (data.votedPollIds.size() == 0 || data.votedPollIds[0] is string)
+        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBlock(data) {
+      return data.keys().hasAll([
+          'index', 'timestampIso', 'pollId', 'faculty', 'candidateId',
+          'voterCommitment', 'previousHash', 'nonce', 'hash',
+          'createdBy', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'index', 'timestampIso', 'pollId', 'faculty', 'candidateId',
+          'voterCommitment', 'previousHash', 'nonce', 'hash',
+          'createdBy', 'createdAt'
+        ])
+        && data.index is int && data.index >= 0 && data.index <= 1000000
+        && data.timestampIso is string && data.timestampIso.size() >= 10 && data.timestampIso.size() <= 40
+        && isValidId(data.pollId)
+        && data.faculty is string && data.faculty.size() >= 2 && data.faculty.size() <= 40
+        && data.candidateId is string && data.candidateId.size() >= 1 && data.candidateId.size() <= 64
+        && data.voterCommitment is string && data.voterCommitment.size() >= 16 && data.voterCommitment.size() <= 128
+        && isHex64(data.previousHash)
+        && data.nonce is int && data.nonce >= 0 && data.nonce <= 100000000
+        && isHex64(data.hash)
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // /admins/{adminId}
+    // ------------------------------------------------------------------
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isAdmin() || (isVerifiedUser() && request.auth.uid == adminId));
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(adminId)
+        && isValidAdmin(incoming())
+        && isChiefAdmin()
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(adminId) && isChiefAdmin() && adminId != request.auth.uid;
+    }
+
+    // ------------------------------------------------------------------
+    // /polls/{pollId}
+    // Public institutional ballots (zero PII); draft polls restricted to admins
+    // ------------------------------------------------------------------
+    match /polls/{pollId} {
+      allow get: if isValidId(pollId) && (existing().status in ['open', 'closed'] || isAdmin());
+      allow list: if resource.data.status in ['open', 'closed'] || isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(pollId)
+        && isValidPoll(incoming())
+        && isAdmin()
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(pollId)
+        && isValidPoll(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'faculty', 'position', 'description', 'status',
+            'startDate', 'endDate', 'candidates', 'totalVotes', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(pollId) && isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // /voters/{voterId}
+    // Strictly PII-isolated: only Admin or matched verified student owner
+    // ------------------------------------------------------------------
+    match /voters/{voterId} {
+      allow get: if isValidId(voterId) && (
+        isAdmin() || (
+          isVerifiedUser() && (
+            existing().ownerUid == request.auth.uid ||
+            existing().collegeEmail == request.auth.token.email
+          )
+        )
+      );
+
+      allow list: if isAdmin() || (
+        isVerifiedUser() && resource.data.collegeEmail == request.auth.token.email
+      );
+
+      allow create: if isVerifiedUser()
+        && isValidId(voterId)
+        && isValidVoter(incoming())
+        && isAdmin()
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(voterId)
+        && isValidVoter(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'voterCode', 'fullName', 'collegeEmail', 'faculty', 'rollNo',
+            'semester', 'passwordHash', 'status', 'faceEnrolled',
+            'faceDescriptorHash', 'votedPollIds', 'ownerUid', 'updatedAt'
+          ])) ||
+          (
+            (existing().ownerUid == request.auth.uid || existing().collegeEmail == request.auth.token.email)
+            && existing().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'faceEnrolled', 'faceDescriptorHash', 'votedPollIds', 'ownerUid', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(voterId) && isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // /blockchain/{blockId}
+    // Public, append-only immutable SHA-256 ledger (zero PII)
+    // ------------------------------------------------------------------
+    match /blockchain/{blockId} {
+      allow get: if isValidId(blockId);
+      allow list: if resource.data.index >= 0;
+
+      allow create: if isVerifiedUser()
+        && isValidId(blockId)
+        && isValidBlock(incoming())
+        && isAdmin()
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          incoming().pollId == 'GENESIS' ||
+          exists(/databases/$(database)/documents/polls/$(incoming().pollId))
+        );
+
+      // Immutable ledger: blocks can never be modified or deleted
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

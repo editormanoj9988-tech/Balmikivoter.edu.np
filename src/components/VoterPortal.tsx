@@ -1,0 +1,629 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Check,
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  Info,
+  ShieldCheck,
+  Users,
+  User,
+  Star,
+  Vote,
+} from 'lucide-react';
+import type {
+  ElectionConfig,
+  EligibleRace,
+  SafeVoter,
+  VoterSession,
+  VoteReceipt,
+} from '../types';
+import { FaceScanner } from './FaceScanner';
+import { PWAInstallButton } from './PWAInstallButton';
+
+interface VoterPortalProps {
+  session: VoterSession;
+  onLogout: () => void;
+  onVoteCast: () => Promise<void>;
+}
+
+type VoterStep = 'home' | 'face' | 'otp' | 'candidates' | 'confirm' | 'success';
+
+export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps) {
+  const [step, setStep] = useState<VoterStep>('home');
+  const [voter, setVoter] = useState<SafeVoter>(session.voter);
+  const [election, setElection] = useState<ElectionConfig | null>(null);
+  const [races, setRaces] = useState<EligibleRace[]>([]);
+  const [activeRaceKey, setActiveRaceKey] = useState<string>('');
+  const [selectedCandidateId, setSelectedCandidateId] = useState<string>('');
+
+  // Multi-factor proof tokens kept strictly in memory
+  const [faceProofToken, setFaceProofToken] = useState('');
+  const [otpProofToken, setOtpProofToken] = useState('');
+
+  // OTP state
+  const [otpChallengeId, setOtpChallengeId] = useState('');
+  const [maskedEmail, setMaskedEmail] = useState('');
+  const [otpDeliveryMode, setOtpDeliveryMode] = useState<'smtp' | 'preview' | ''>('');
+  const [otpPreviewCode, setOtpPreviewCode] = useState('');
+  const [otpInput, setOtpInput] = useState('');
+  const [otpExpiresSec, setOtpExpiresSec] = useState(300);
+  const [otpResendSec, setOtpResendSec] = useState(45);
+  const [otpBusy, setOtpBusy] = useState(false);
+  const [otpError, setOtpError] = useState('');
+
+  const [castBusy, setCastBusy] = useState(false);
+  const [castError, setCastError] = useState('');
+  const [receipt, setReceipt] = useState<VoteReceipt | null>(null);
+
+  const loadRaces = useCallback(async () => {
+    const resp = await fetch('/api/voter/races', {
+      headers: { Authorization: `Bearer ${session.token}` },
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    setElection(data.election);
+    setVoter(data.voter);
+    setRaces(data.races || []);
+  }, [session.token]);
+
+  useEffect(() => {
+    void loadRaces();
+  }, [loadRaces]);
+
+  // Countdown timer on Page 10 (Check your email)
+  useEffect(() => {
+    if (step !== 'otp') return;
+    const timer = window.setInterval(() => {
+      setOtpExpiresSec((s) => (s > 0 ? s - 1 : 0));
+      setOtpResendSec((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [step]);
+
+  const sendOtp = useCallback(async () => {
+    setOtpBusy(true);
+    setOtpError('');
+    try {
+      const resp = await fetch('/api/otp/send', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.token}`,
+        },
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setOtpError(data.error || 'Could not send OTP.');
+        return;
+      }
+      setOtpChallengeId(data.challengeId);
+      setMaskedEmail(data.maskedEmail || voter.email);
+      setOtpDeliveryMode(data.deliveryMode === 'smtp' ? 'smtp' : 'preview');
+      setOtpPreviewCode(data.previewCode || '');
+      setOtpExpiresSec(data.expiresInSeconds || 300);
+      setOtpResendSec(45);
+      setOtpInput('');
+    } catch {
+      setOtpError('Network error while sending OTP.');
+    } finally {
+      setOtpBusy(false);
+    }
+  }, [session.token, voter.email]);
+
+  const activeRace = races.find((r) => r.raceKey === activeRaceKey) || null;
+  const selectedCandidate =
+    activeRace?.candidates.find((c) => c.id === selectedCandidateId) || null;
+
+  const openRace = (race: EligibleRace) => {
+    setActiveRaceKey(race.raceKey);
+    setSelectedCandidateId('');
+    setCastError('');
+    // Show candidates with PP, name, party & slogan FIRST before verification
+    setStep('candidates');
+  };
+
+  const proceedFromCandidateSelection = () => {
+    if (!selectedCandidateId) return;
+    setCastError('');
+    if (!faceProofToken) {
+      setStep('face');
+    } else if (!otpProofToken) {
+      setStep('otp');
+      void sendOtp();
+    } else {
+      setStep('confirm');
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!otpChallengeId) return;
+    setOtpBusy(true);
+    setOtpError('');
+    try {
+      const resp = await fetch('/api/otp/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({ challengeId: otpChallengeId, code: otpInput.trim() }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setOtpError(data.error || 'Incorrect verification code.');
+        return;
+      }
+      setOtpProofToken(data.otpProofToken);
+      setOtpPreviewCode('');
+      setStep(selectedCandidateId ? 'confirm' : 'candidates');
+    } catch {
+      setOtpError('Network error while verifying code.');
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const handleCastVote = async () => {
+    if (!activeRace || !selectedCandidate) return;
+    setCastBusy(true);
+    setCastError('');
+    try {
+      const resp = await fetch('/api/voter/vote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({
+          raceKey: activeRace.raceKey,
+          candidateId: selectedCandidate.id,
+          faceProofToken,
+          otpProofToken,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setCastError(data.error || 'Could not record vote.');
+        return;
+      }
+      setVoter(data.voter);
+      setReceipt(data.receipt);
+      setStep('success');
+      await loadRaces();
+      await onVoteCast();
+    } catch {
+      setCastError('Network error while submitting ballot.');
+    } finally {
+      setCastBusy(false);
+    }
+  };
+
+  const formatTimer = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+
+  return (
+    <div className="min-h-screen bg-[#FAF7F2] flex flex-col">
+      {/* Exact white top bar from PDF Pages 8–13 */}
+      <header className="bg-white border-b border-[#EFE7DF]">
+        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={() => setStep('home')}
+            className="flex items-center gap-3 text-left"
+          >
+            <img
+              src="/src/assets/images/blc_logo.png"
+              alt="Balmiki Lincoln College logo"
+              className="w-10 h-10 object-contain"
+            />
+            <span className="font-bold text-base text-[#2B1810] whitespace-nowrap">
+              Balmiki Lincoln College
+            </span>
+          </button>
+
+          <div className="flex items-center gap-4">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={onLogout}
+              className="text-sm font-medium text-[#9A422D] hover:underline whitespace-nowrap"
+            >
+              Logout
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 w-full max-w-7xl mx-auto px-6 py-10">
+        {/* PAGE 8: Welcome, Student Home */}
+        {step === 'home' && (
+          <div className="space-y-7">
+            <div>
+              <h1 className="text-4xl font-bold text-[#2B1810] tracking-tight">
+                Welcome, {voter.fullName}
+              </h1>
+              <p className="text-sm text-[#4D3B32] mt-2">
+                Student ID {voter.studentId}. {voter.faculty}, semester {voter.semester}. CR and faculty representative election,{' '}
+                {election?.status === 'open' ? 'open now.' : 'currently closed.'}
+              </p>
+            </div>
+
+            <div className="grid md:grid-cols-3 gap-6">
+              {races.map((race) => (
+                <div key={race.raceKey} className="blc-card p-6 flex flex-col gap-4">
+                  <h2 className="text-xl font-bold text-[#2B1810]">{race.title}</h2>
+                  <div>
+                    <span className="blc-pill">
+                      {race.voted ? 'Voted' : 'Not voted'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={race.voted || race.status !== 'open'}
+                    onClick={() => openRace(race)}
+                    className="blc-btn-primary w-full py-3 text-sm mt-auto"
+                  >
+                    {race.voted ? 'Vote recorded' : 'View candidates'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* PAGE 9: Face Verification */}
+        {step === 'face' && (
+          <FaceScanner
+            voterToken={session.token}
+            faceEnrolled={voter.faceEnrolled}
+            onBack={() => setStep(activeRace ? 'candidates' : 'home')}
+            onSuccess={({ faceProofToken: token, enrolledNow }) => {
+              setFaceProofToken(token);
+              if (enrolledNow) {
+                setVoter((prev) => ({ ...prev, faceEnrolled: true, status: 'verified' }));
+              }
+              if (!otpProofToken) {
+                setStep('otp');
+                void sendOtp();
+              } else {
+                setStep(selectedCandidateId ? 'confirm' : 'candidates');
+              }
+            }}
+          />
+        )}
+
+        {/* PAGE 10: Check your email */}
+        {step === 'otp' && (
+          <div className="max-w-lg mx-auto blc-card p-7 sm:p-9 space-y-5">
+            <button
+              type="button"
+              onClick={() => setStep(activeRace ? 'candidates' : 'home')}
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-[#9A422D] hover:text-[#2B1810]"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              Back to candidates
+            </button>
+            <div className="space-y-2">
+              <span className="blc-pill">Step 2 of 2, required</span>
+              <p className="text-sm font-medium text-[#2B1810]">✓ Face verified</p>
+              <h2 className="text-3xl font-bold text-[#2B1810] tracking-tight">
+                Check your email
+              </h2>
+              <p className="text-sm text-[#4D3B32]">
+                Enter the 6-digit code sent to {maskedEmail || voter.email}.
+              </p>
+            </div>
+
+            {otpDeliveryMode === 'smtp' && !otpError && (
+              <div className="rounded-xl bg-[#E9F7EF] border border-[#5BD68F] px-4 py-3 text-sm text-[#166534]">
+                ✓ A 6-digit verification code was sent to your registered email inbox (check Spam/Junk too).
+              </div>
+            )}
+
+            {otpPreviewCode && (
+              <div className="rounded-xl bg-[#F6EBC5] border border-[#E7D39C] px-4 py-3 text-sm text-[#4A3410]">
+                Preview mail code (add SMTP secrets in Settings → Secrets to send real emails):{' '}
+                <strong className="font-mono tracking-widest select-all">{otpPreviewCode}</strong>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleVerifyOtp(e)} className="space-y-4">
+              <div>
+                <label className="block text-sm font-semibold text-[#2B1810] mb-1.5">
+                  One-time password
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={otpInput}
+                  onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="blc-input font-mono tracking-[0.2em]"
+                />
+              </div>
+
+              <p className="text-sm text-[#4D3B32] tabular-nums">
+                Expires in {formatTimer(otpExpiresSec)}. Resend available in {formatTimer(otpResendSec)}.
+              </p>
+
+              {otpError && (
+                <p className="text-sm text-[#7F1D1D] flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{otpError}</span>
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={otpBusy || otpInput.length !== 6}
+                className="blc-btn-primary w-full py-3 text-sm"
+              >
+                {otpBusy ? 'Verifying…' : 'Verify OTP and proceed to voting'}
+              </button>
+              <button
+                type="button"
+                disabled={otpBusy || otpResendSec > 0}
+                onClick={() => void sendOtp()}
+                className="blc-btn-outline w-full py-3 text-sm"
+              >
+                Resend OTP
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* PAGE 11: Choose Your Candidate (Screenshot #1 layout in BLC warm palette) */}
+        {step === 'candidates' && activeRace && (
+          <div className="max-w-5xl mx-auto space-y-6">
+            {/* Instruction bar */}
+            <div className="rounded-xl bg-[#F6EBC5]/70 border border-[#E7D39C] px-4 py-2.5 flex items-center gap-2.5 text-sm text-[#3A1F14]">
+              <Info className="w-4 h-4 shrink-0 text-[#9A422D]" />
+              <span>
+                Please select one candidate and click on <strong>“Cast Vote”</strong> to continue
+                to verification and submit your vote.
+              </span>
+            </div>
+
+            {/* Header with Back button */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#3A1F14] text-[#F6EBC5] flex items-center justify-center shrink-0">
+                  <Users className="w-5 h-5" />
+                </div>
+                <div>
+                  <h1 className="text-2xl sm:text-3xl font-bold text-[#2B1810] tracking-tight">
+                    Choose Your Candidate
+                  </h1>
+                  <p className="text-sm text-[#5C463B]">{activeRace.title}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStep('home')}
+                className="blc-btn-outline px-4 py-2 text-sm inline-flex items-center gap-1.5"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back
+              </button>
+            </div>
+
+            {activeRace.candidates.length === 0 ? (
+              <div className="blc-card p-10 text-center space-y-4">
+                <p className="text-base font-semibold text-[#2B1810]">
+                  No candidates registered for {activeRace.title} yet.
+                </p>
+                <p className="text-sm text-[#5C463B]">
+                  Ask the Election Administrator to add candidates (with PP photo) under Manage candidates.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setStep('home')}
+                  className="blc-btn-outline px-6 py-2.5 text-sm inline-flex items-center gap-1.5"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Back to positions
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {activeRace.candidates.map((cand, idx) => {
+                    const selected = selectedCandidateId === cand.id;
+                    const partyColors = [
+                      'bg-[#3A1F14] text-white',
+                      'bg-[#9A422D] text-white',
+                      'bg-[#2C6E49] text-white',
+                      'bg-[#8A5A10] text-white',
+                    ];
+                    const partyBadgeClass = partyColors[idx % partyColors.length];
+
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        onClick={() => setSelectedCandidateId(cand.id)}
+                        className={`group relative text-center rounded-2xl bg-white p-4 flex flex-col items-center gap-3.5 transition-all cursor-pointer border-2 ${
+                          selected
+                            ? 'border-[#9A422D] shadow-md ring-2 ring-[#9A422D]/20'
+                            : 'border-[#E7DDD2] hover:border-[#C49335] shadow-sm'
+                        }`}
+                      >
+                        {/* Top-right selection ring / checkmark */}
+                        <span
+                          className={`absolute top-6 right-6 z-10 w-7 h-7 rounded-full flex items-center justify-center transition-colors border-2 ${
+                            selected
+                              ? 'bg-[#9A422D] border-[#9A422D] text-white shadow'
+                              : 'bg-white/90 border-[#C9BCB0] text-transparent group-hover:border-[#9A422D]'
+                          }`}
+                        >
+                          <Check className="w-4 h-4" strokeWidth={3} />
+                        </span>
+
+                        {/* Candidate PP / Portrait Photograph */}
+                        <div className="w-full aspect-[4/3] rounded-xl bg-[#EFE7DF] overflow-hidden flex items-center justify-center">
+                          {cand.photoUrl ? (
+                            <img
+                              src={cand.photoUrl}
+                              alt={cand.name}
+                              className="w-full h-full object-cover object-top"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center justify-center gap-1.5 text-[#8A756A]">
+                              <User className="w-12 h-12 opacity-60" />
+                              <span className="text-xs font-medium">No photo uploaded</span>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Candidate name & position */}
+                        <div className="space-y-1 px-1">
+                          <h2 className="text-lg font-bold text-[#2B1810] leading-snug">
+                            {cand.name}
+                          </h2>
+                          <p className="text-xs text-[#5C463B]">{cand.badge}</p>
+                        </div>
+
+                        {/* Party / Panel pill badge (if set by admin) */}
+                        {cand.party && (
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs font-semibold ${partyBadgeClass}`}
+                          >
+                            <Star className="w-3 h-3 fill-current" />
+                            {cand.party}
+                          </span>
+                        )}
+
+                        {/* Slogan / Details quote (if set by admin) */}
+                        {cand.slogan && (
+                          <p className="text-xs italic text-[#4D3B32] px-2 pb-1 leading-relaxed">
+                            “{cand.slogan}”
+                          </p>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Centered Cast Vote CTA + Back button + security footer */}
+                <div className="flex flex-col items-center gap-3 pt-3">
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setStep('home')}
+                      className="blc-btn-outline px-6 py-3 text-sm inline-flex items-center gap-1.5"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!selectedCandidateId}
+                      onClick={proceedFromCandidateSelection}
+                      className="blc-btn-primary px-10 py-3 text-sm inline-flex items-center gap-2 disabled:opacity-50"
+                    >
+                      <Vote className="w-4 h-4" />
+                      {faceProofToken && otpProofToken ? 'Cast Vote' : 'Verify & Cast Vote'}
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="rounded-xl bg-[#EFE7DF]/70 border border-[#DFD4C8] px-5 py-2 text-xs text-[#4D3B32] inline-flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#2C6E49]" />
+                    <span>Your vote is secure and confidential.</span>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* PAGE 12: Confirm your vote */}
+        {step === 'confirm' && activeRace && selectedCandidate && (
+          <div className="max-w-lg mx-auto blc-card p-8 sm:p-10 space-y-5">
+            <h2 className="text-3xl font-bold text-[#2B1810] tracking-tight">
+              Confirm your vote
+            </h2>
+            <p className="text-sm text-[#4D3B32]">Position: {activeRace.title}</p>
+            <p className="text-2xl font-bold text-[#2B1810]">{selectedCandidate.name}</p>
+            <p className="text-sm text-[#4D3B32]">You cannot change this vote after submitting.</p>
+
+            {castError && (
+              <p className="text-sm text-[#7F1D1D] flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{castError}</span>
+              </p>
+            )}
+
+            <div className="space-y-3 pt-2">
+              <button
+                type="button"
+                disabled={castBusy}
+                onClick={() => void handleCastVote()}
+                className="blc-btn-primary w-full py-3 text-sm"
+              >
+                {castBusy ? 'Sealing vote on blockchain…' : 'Cast vote'}
+              </button>
+              <button
+                type="button"
+                disabled={castBusy}
+                onClick={() => setStep('candidates')}
+                className="blc-btn-outline w-full py-3 text-sm"
+              >
+                Go back
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* PAGE 13: Congratulations! Your vote is cast */}
+        {step === 'success' && (
+          <div className="max-w-lg mx-auto blc-card p-8 sm:p-10 space-y-5">
+            <div className="w-10 h-10 rounded-full bg-[#9A422D] text-white flex items-center justify-center mx-auto">
+              <Check className="w-5 h-5" strokeWidth={2.5} />
+            </div>
+
+            <div className="space-y-2">
+              <h2 className="text-3xl font-bold text-[#2B1810] tracking-tight">
+                Congratulations!
+              </h2>
+              <h3 className="text-xl font-bold text-[#2B1810]">Your vote is cast</h3>
+              <p className="text-sm text-[#4D3B32] leading-relaxed">
+                Thank you for helping shape Balmiki Lincoln College. Your{' '}
+                {receipt?.positionType.toLowerCase() || 'election'} vote is recorded. Your choice is not shown or linked to your name.
+              </p>
+            </div>
+
+            {receipt && (
+              <div className="rounded-xl bg-[#FAF7F2] border border-[#EFE7DF] p-4 text-xs font-mono space-y-1 text-[#4D3B32]">
+                <p>
+                  <span className="font-sans font-semibold">Blockchain receipt:</span> Block #
+                  {receipt.blockIndex} · Nonce {receipt.nonce}
+                </p>
+                <p className="break-all text-[#9A422D]">{receipt.blockHash}</p>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCandidateId('');
+                setActiveRaceKey('');
+                setStep('home');
+              }}
+              className="blc-btn-primary w-full py-3 text-sm"
+            >
+              Vote for next position
+            </button>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

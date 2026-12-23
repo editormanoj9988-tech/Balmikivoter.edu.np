@@ -1,0 +1,203 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #faf7f2;
+    color: #2b1810;
+    scroll-behavior: smooth;
+  }
+
+  button, a, [role="button"] {
+    cursor: pointer;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.blc-card {
+  background-color: #ffffff;
+  border: 1px solid #efe7df;
+  border-radius: 16px;
+  box-shadow: 0 2px 12px rgba(45, 28, 20, 0.05);
+}
+
+.blc-btn-primary {
+  background-color: #9a422d;
+  color: #ffffff;
+  border-radius: 10px;
+  font-weight: 600;
+  transition: background-color 150ms ease;
+}
+.blc-btn-primary:hover:not(:disabled) {
+  background-color: #803523;
+}
+.blc-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.blc-btn-outline {
+  background-color: #ffffff;
+  color: #9a422d;
+  border: 1px solid #9a422d;
+  border-radius: 10px;
+  font-weight: 600;
+  transition: background-color 150ms ease;
+}
+.blc-btn-outline:hover:not(:disabled) {
+  background-color: #fdf6f3;
+}
+.blc-btn-outline:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.blc-input {
+  width: 100%;
+  background-color: #ffffff;
+  border: 1px solid #d9cfc6;
+  border-radius: 10px;
+  padding: 0.625rem 0.875rem;
+  font-size: 0.9rem;
+  color: #2b1810;
+  transition: border-color 150ms ease;
+}
+.blc-input:focus {
+  outline: none;
+  border-color: #9a422d;
+}
+
+.blc-pill {
+  display: inline-flex;
+  align-items: center;
+  background-color: #f6ebc5;
+  color: #4a3410;
+  border-radius: 9999px;
+  padding: 0.2rem 0.7rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@keyframes blc-ballot-drop {
+  0% {
+    opacity: 0;
+    transform: translateY(-48px) scale(0.94);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(-28px) scale(1);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(16px) scale(0.98);
+  }
+  100% {
+    opacity: 0.95;
+    transform: translateY(88px) scale(0.92);
+  }
+}
+
+@keyframes blc-slot-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes blc-box-settle {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes blc-check-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes blc-fade-up {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes blc-progress-fill {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+.blc-anim-ballot {
+  animation: blc-ballot-drop 2.2s cubic-bezier(0.22, 1, 0.36, 1) 0.45s both;
+}
+.blc-anim-slot {
+  animation: blc-slot-pulse 1.2s ease-in-out 0.4s 3 both;
+}
+.blc-anim-box {
+  animation: blc-box-settle 0.75s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.blc-anim-check {
+  animation: blc-check-pop 0.55s cubic-bezier(0.34, 1.56, 0.64, 1) 2.55s both;
+}
+.blc-anim-wordmark {
+  animation: blc-fade-up 0.8s ease-out 0.9s both;
+}
+.blc-anim-progress {
+  transform-origin: left center;
+  animation: blc-progress-fill 4.35s cubic-bezier(0.4, 0, 0.2, 1) 0.15s both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .blc-anim-ballot,
+  .blc-anim-slot,
+  .blc-anim-box,
+  .blc-anim-check,
+  .blc-anim-wordmark,
+  .blc-anim-progress {
+    animation: none !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}

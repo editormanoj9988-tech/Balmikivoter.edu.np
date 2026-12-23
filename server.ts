@@ -1,0 +1,2028 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import express, { type Request, type Response } from 'express';
+import nodemailer from 'nodemailer';
+import { GoogleGenAI } from '@google/genai';
+import { createServer as createViteServer } from 'vite';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const NODE_ENV = process.env.NODE_ENV || 'development';
+const POW_DIFFICULTY_PREFIX = '000';
+
+type Faculty = 'BIT' | 'BBA' | 'BHM';
+type PositionType =
+  | 'Class representative'
+  | 'Faculty representative, boy'
+  | 'Faculty representative, girl';
+
+const FACULTIES = new Set<Faculty>(['BIT', 'BBA', 'BHM']);
+const FACULTY_MAX_SEMESTER: Record<Faculty, number> = {
+  BIT: 7,
+  BBA: 8,
+  BHM: 6,
+};
+const POSITION_TYPES = new Set<PositionType>([
+  'Class representative',
+  'Faculty representative, boy',
+  'Faculty representative, girl',
+]);
+
+// Ephemeral fallback kept strictly in memory (never written to disk or .env)
+const SESSION_SECRET =
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+interface AdminAccount {
+  username: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
+interface ElectionConfig {
+  name: string;
+  startsAt: string;
+  endsAt: string;
+  status: 'draft' | 'open' | 'closed';
+  updatedAt: string;
+}
+
+interface ElectionPosition {
+  id: string;
+  title: string;
+  seats: string;
+  positionType: PositionType;
+  faculties: Faculty[];
+  minSemester?: number;
+  maxSemester?: number;
+  status: 'open' | 'closed';
+}
+
+interface CandidateRecord {
+  id: string;
+  name: string;
+  faculty: Faculty;
+  positionType: PositionType;
+  semester: number | null;
+  photoUrl: string;
+  party?: string;
+  slogan?: string;
+  votes: number;
+  createdAt: string;
+}
+
+interface StoredVoter {
+  id: string;
+  studentId: string;
+  fullName: string;
+  email: string;
+  faculty: Faculty;
+  semester: number;
+  passwordHash: string;
+  status: 'verified' | 'pending' | 'deactivated';
+  faceEnrolled: boolean;
+  faceDescriptorHash: string;
+  faceTemplate: number[];
+  faceEdgeTemplate?: number[];
+  faceAngleTemplates?: Partial<Record<'center' | 'left' | 'right' | 'up' | 'down', number[]>>;
+  faceVersion?: 1 | 2;
+  votedRaceKeys: string[];
+  createdAt: string;
+}
+
+interface ActivityLogEntry {
+  id: string;
+  time: string;
+  timestampIso: string;
+  action: string;
+}
+
+interface StoredBlock {
+  id: string;
+  index: number;
+  timestampIso: string;
+  raceKey: string;
+  faculty: string;
+  positionType: string;
+  candidateId: string;
+  voterCommitment: string;
+  previousHash: string;
+  nonce: number;
+  hash: string;
+}
+
+interface PortalState {
+  adminAccount: AdminAccount | null;
+  election: ElectionConfig;
+  positions: ElectionPosition[];
+  voters: StoredVoter[];
+  candidates: CandidateRecord[];
+  activityLog: ActivityLogEntry[];
+  blocks: StoredBlock[];
+  nextStudentSeq: number;
+  updatedAt: string;
+}
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STATE_FILE = path.join(DATA_DIR, 'blc-portal-state.json');
+
+function canonicalBlockPayload(block: {
+  index: number;
+  timestampIso: string;
+  raceKey: string;
+  faculty: string;
+  positionType: string;
+  candidateId: string;
+  voterCommitment: string;
+  previousHash: string;
+  nonce: number;
+}): string {
+  return [
+    block.index,
+    block.timestampIso,
+    block.raceKey,
+    block.faculty,
+    block.positionType,
+    block.candidateId,
+    block.voterCommitment,
+    block.previousHash,
+    block.nonce,
+  ].join('|');
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function mineBlock(params: {
+  index: number;
+  timestampIso: string;
+  raceKey: string;
+  faculty: string;
+  positionType: string;
+  candidateId: string;
+  voterCommitment: string;
+  previousHash: string;
+}): StoredBlock {
+  let nonce = 0;
+  let hash = '';
+  while (true) {
+    hash = sha256Hex(canonicalBlockPayload({ ...params, nonce }));
+    if (hash.startsWith(POW_DIFFICULTY_PREFIX)) break;
+    nonce++;
+    if (nonce > 2_000_000) {
+      throw new Error('Proof-of-work mining exceeded safety bound.');
+    }
+  }
+  return {
+    id: `block_${String(params.index).padStart(6, '0')}`,
+    ...params,
+    nonce,
+    hash,
+  };
+}
+
+function defaultPositions(): ElectionPosition[] {
+  return [
+    {
+      id: 'pos_bit_cr',
+      title: 'BIT class representative, semesters 1–7',
+      seats: 'One per class',
+      positionType: 'Class representative',
+      faculties: ['BIT'],
+      minSemester: 1,
+      maxSemester: 7,
+      status: 'open',
+    },
+    {
+      id: 'pos_bba_cr',
+      title: 'BBA class representative, semesters 1–8',
+      seats: 'One per class',
+      positionType: 'Class representative',
+      faculties: ['BBA'],
+      minSemester: 1,
+      maxSemester: 8,
+      status: 'open',
+    },
+    {
+      id: 'pos_bhm_cr',
+      title: 'BHM class representative, semesters 1–6',
+      seats: 'One per class',
+      positionType: 'Class representative',
+      faculties: ['BHM'],
+      minSemester: 1,
+      maxSemester: 6,
+      status: 'open',
+    },
+    {
+      id: 'pos_fac_boy',
+      title: 'Faculty representative, boy',
+      seats: 'BIT, BBA, BHM',
+      positionType: 'Faculty representative, boy',
+      faculties: ['BIT', 'BBA', 'BHM'],
+      status: 'open',
+    },
+    {
+      id: 'pos_fac_girl',
+      title: 'Faculty representative, girl',
+      seats: 'BIT, BBA, BHM',
+      positionType: 'Faculty representative, girl',
+      faculties: ['BIT', 'BBA', 'BHM'],
+      status: 'open',
+    },
+  ];
+}
+
+function formatHHMM(date = new Date()): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+function createInitialState(): PortalState {
+  const nowIso = new Date().toISOString();
+  const genesis = mineBlock({
+    index: 0,
+    timestampIso: nowIso,
+    raceKey: 'GENESIS',
+    faculty: 'ALL',
+    positionType: 'GENESIS',
+    candidateId: 'GENESIS',
+    voterCommitment: sha256Hex('BALMIKI_LINCOLN_COLLEGE_BIRTAMODE_GENESIS_2026'),
+    previousHash: '0'.repeat(64),
+  });
+  return {
+    adminAccount: null,
+    election: {
+      name: 'Student council 2026',
+      startsAt: '',
+      endsAt: '',
+      status: 'open',
+      updatedAt: nowIso,
+    },
+    positions: defaultPositions(),
+    voters: [],
+    candidates: [],
+    activityLog: [
+      {
+        id: 'log_init',
+        time: formatHHMM(),
+        timestampIso: nowIso,
+        action: 'Election portal initialized with blockchain genesis block',
+      },
+    ],
+    blocks: [genesis],
+    nextStudentSeq: 1,
+    updatedAt: nowIso,
+  };
+}
+
+function loadState(): PortalState {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (!fs.existsSync(STATE_FILE)) {
+      const init = createInitialState();
+      fs.writeFileSync(STATE_FILE, JSON.stringify(init, null, 2), 'utf8');
+      return init;
+    }
+    const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as PortalState;
+    if (!Array.isArray(parsed.blocks) || parsed.blocks.length === 0) {
+      return createInitialState();
+    }
+    if (!Array.isArray(parsed.positions)) parsed.positions = defaultPositions();
+    if (!Array.isArray(parsed.voters)) parsed.voters = [];
+    if (!Array.isArray(parsed.candidates)) parsed.candidates = [];
+    if (!Array.isArray(parsed.activityLog)) parsed.activityLog = [];
+    if (typeof parsed.nextStudentSeq !== 'number') parsed.nextStudentSeq = parsed.voters.length + 1;
+    return parsed;
+  } catch (err) {
+    console.error('Failed to load state file, starting fresh:', err);
+    return createInitialState();
+  }
+}
+
+let state: PortalState = loadState();
+
+function saveState(): void {
+  state.updatedAt = new Date().toISOString();
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const tmp = `${STATE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+  fs.renameSync(tmp, STATE_FILE);
+}
+
+function addActivity(action: string): void {
+  const now = new Date();
+  state.activityLog.unshift({
+    id: `log_${crypto.randomBytes(4).toString('hex')}`,
+    time: formatHHMM(now),
+    timestampIso: now.toISOString(),
+    action: action.slice(0, 160),
+  });
+  if (state.activityLog.length > 80) {
+    state.activityLog = state.activityLog.slice(0, 80);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SSE Real-Time Broadcast
+// ---------------------------------------------------------------------------
+const sseClients = new Set<Response>();
+
+function publicSnapshot() {
+  return {
+    election: state.election,
+    positions: state.positions,
+    totalRegisteredVoters: state.voters.filter((v) => v.status !== 'deactivated').length,
+    totalVotesCast: state.blocks.filter((b) => b.index > 0).length,
+    blocks: state.blocks,
+    updatedAt: state.updatedAt,
+  };
+}
+
+function broadcastUpdate(): void {
+  const payload = `data: ${JSON.stringify(publicSnapshot())}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Password & Token Crypto Helpers
+// ---------------------------------------------------------------------------
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex || expectedHex.length !== 128) return false;
+  const actualBuf = crypto.scryptSync(password, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function timingSafeTextEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function generateTempPassword(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = crypto.randomBytes(10);
+  let out = '';
+  for (let i = 0; i < 10; i++) out += chars[bytes[i] % chars.length];
+  return out;
+}
+
+function formatStudentId(seq: number): string {
+  return `BLC-2026-${String(seq).padStart(4, '0')}`;
+}
+
+function allocateNextStudentId(): string {
+  let id = formatStudentId(state.nextStudentSeq);
+  while (state.voters.some((v) => v.studentId === id)) {
+    state.nextStudentSeq += 1;
+    id = formatStudentId(state.nextStudentSeq);
+  }
+  state.nextStudentSeq += 1;
+  return id;
+}
+
+function signToken(payload: Record<string, unknown>, ttlSeconds: number): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(
+    JSON.stringify({
+      ...payload,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+    })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`${header}.${body}`)
+    .digest('base64url');
+  return `${header}.${body}.${sig}`;
+}
+
+function verifyToken<T = Record<string, unknown>>(token: string): T | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [header, body, sig] = parts;
+    const expected = crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(`${header}.${body}`)
+      .digest('base64url');
+    if (!timingSafeTextEqual(sig, expected)) return null;
+    const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as T & {
+      exp?: number;
+    };
+    if (!decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function requireAdmin(req: Request): { username: string } | null {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const payload = verifyToken<{ kind?: string; username?: string }>(token);
+  if (!payload || payload.kind !== 'admin' || !payload.username) return null;
+  return { username: payload.username };
+}
+
+function requireVoter(req: Request): StoredVoter | null {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const payload = verifyToken<{ kind?: string; voterId?: string }>(token);
+  if (!payload || payload.kind !== 'voter' || !payload.voterId) return null;
+  const voter = state.voters.find((v) => v.id === payload.voterId && v.status !== 'deactivated');
+  return voter || null;
+}
+
+function sanitizeVoter(v: StoredVoter) {
+  return {
+    id: v.id,
+    studentId: v.studentId,
+    fullName: v.fullName,
+    email: v.email,
+    faculty: v.faculty,
+    semester: v.semester,
+    status: v.status,
+    faceEnrolled: v.faceEnrolled,
+    faceDescriptorHash: v.faceDescriptorHash,
+    votedRaceKeys: v.votedRaceKeys,
+    createdAt: v.createdAt,
+  };
+}
+
+function candidateBadge(c: { faculty: Faculty; positionType: PositionType; semester: number | null }): string {
+  if (c.positionType === 'Class representative') {
+    return `${c.faculty} semester ${c.semester ?? 1} CR`;
+  }
+  if (c.positionType === 'Faculty representative, boy') {
+    return `${c.faculty} faculty rep, boy`;
+  }
+  return `${c.faculty} faculty rep, girl`;
+}
+
+function makeRaceKey(faculty: Faculty, positionType: PositionType, semester: number | null): string {
+  if (positionType === 'Class representative') {
+    return `${faculty}_SEM${semester ?? 1}_CR`;
+  }
+  if (positionType === 'Faculty representative, boy') {
+    return `${faculty}_FAC_BOY`;
+  }
+  return `${faculty}_FAC_GIRL`;
+}
+
+function isSafePhotoUrl(url: unknown): string {
+  if (typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 600_000) return '';
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length !== b.length || a.length === 0) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  const d = Math.sqrt(na) * Math.sqrt(nb);
+  return d < 1e-8 ? 0 : dot / d;
+}
+
+// ---------------------------------------------------------------------------
+// OTP Store (HMAC-hashed, single-use, 5-min expiry)
+// ---------------------------------------------------------------------------
+interface OtpChallenge {
+  otpHash: string;
+  voterId: string;
+  email: string;
+  expiresAt: number;
+  attempts: number;
+  used: boolean;
+}
+const otpChallenges = new Map<string, OtpChallenge>();
+const otpLastSent = new Map<string, number>();
+
+function hashOtp(code: string, challengeId: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(`${challengeId}:${code}`).digest('hex');
+}
+
+function isValidEmailAddress(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  const angleMatch = trimmed.match(/<([^<>]+)>$/);
+  const addr = (angleMatch ? angleMatch[1] : trimmed).trim();
+  return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(addr);
+}
+
+function isValidSmtpHost(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed === 'localhost' || /^[a-z0-9.-]+\.[a-z]{2,}$/.test(trimmed);
+}
+
+function resolveSmtpFrom(): string | null {
+  const from = process.env.SMTP_FROM?.trim();
+  if (isValidEmailAddress(from)) return from!;
+  const user = process.env.SMTP_USER?.trim();
+  if (isValidEmailAddress(user)) return user!;
+  return null;
+}
+
+function isSmtpConfigured(): boolean {
+  return Boolean(
+    isValidSmtpHost(process.env.SMTP_HOST) &&
+      process.env.SMTP_USER?.trim() &&
+      process.env.SMTP_PASS?.trim() &&
+      resolveSmtpFrom()
+  );
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function sendRealOtpEmail(toEmail: string, fullName: string, otp: string): Promise<void> {
+  const fromAddress = resolveSmtpFrom();
+  if (!fromAddress) {
+    throw new Error('SMTP_FROM or SMTP_USER must be a valid email address.');
+  }
+  const host = process.env.SMTP_HOST?.trim() || '';
+  const user = process.env.SMTP_USER?.trim() || '';
+  let pass = process.env.SMTP_PASS?.trim() || '';
+  // Gmail App Passwords are often copied with spaces (xxxx xxxx xxxx xxxx)
+  if (host.toLowerCase().includes('gmail.com')) {
+    pass = pass.replace(/\s+/g, '');
+  }
+  const parsedPort = Number(process.env.SMTP_PORT || 587);
+  const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 587;
+  const transporter = nodemailer.createTransport({
+    host,
+    port,
+    secure: port === 465,
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    auth: { user, pass },
+  });
+
+  const safeName = escapeHtml(fullName || 'Student');
+  const safeOtp = escapeHtml(otp);
+  await transporter.sendMail({
+    from: `"Balmiki Lincoln College Voting" <${fromAddress.includes('<') ? fromAddress.match(/<([^>]+)>/)?.[1] || fromAddress : fromAddress}>`,
+    to: toEmail,
+    subject: 'Your Balmiki Lincoln College Voting OTP Code',
+    text: `Dear ${fullName},\n\nYour 6-digit verification code to cast your vote is: ${otp}\n\nThis code expires in 5 minutes and can only be used once. Do not share this code with anyone.\n\nBalmiki Lincoln College, Birtamode, Jhapa, Nepal`,
+    html: `
+      <div style="font-family:Arial,Helvetica,sans-serif;background:#FAF7F2;padding:24px;color:#2B1810;">
+        <div style="max-width:460px;margin:0 auto;background:#FFFFFF;border:1px solid #EFE7DF;border-radius:14px;overflow:hidden;">
+          <div style="background:#3A1F14;color:#FAF7F2;padding:18px 22px;">
+            <div style="font-size:16px;font-weight:700;">Balmiki Lincoln College</div>
+            <div style="font-size:12px;color:#F6EBC5;margin-top:2px;">Electronic Voting Portal — One-Time Password</div>
+          </div>
+          <div style="padding:24px 22px;">
+            <p style="margin:0 0 12px;font-size:14px;">Dear <strong>${safeName}</strong>,</p>
+            <p style="margin:0 0 16px;font-size:14px;line-height:1.5;color:#4D3B32;">
+              Use the 6-digit verification code below to confirm your identity and proceed to cast your vote:
+            </p>
+            <div style="background:#F6EBC5;border:1px solid #E7D39C;border-radius:10px;padding:14px;text-align:center;margin:16px 0;">
+              <span style="font-family:'Courier New',monospace;font-size:28px;font-weight:700;letter-spacing:8px;color:#2B1810;">${safeOtp}</span>
+            </div>
+            <p style="margin:0;font-size:12px;line-height:1.5;color:#5C463B;">
+              This code expires in <strong>5 minutes</strong> and can be used once. Never share it with anyone.
+            </p>
+          </div>
+          <div style="background:#FAF7F2;border-top:1px solid #EFE7DF;padding:12px 22px;font-size:11px;color:#7A6357;">
+            Balmiki Lincoln College, Birtamode, Jhapa, Nepal · Established 2014
+          </div>
+        </div>
+      </div>
+    `,
+  });
+}
+
+function buildAdminOverview(username: string) {
+  return {
+    adminUsername: username,
+    election: state.election,
+    positions: state.positions,
+    voters: state.voters.map(sanitizeVoter),
+    candidates: state.candidates,
+    activityLog: state.activityLog,
+    blocks: state.blocks,
+    smtpConfigured: isSmtpConfigured(),
+    updatedAt: state.updatedAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Express App
+// ---------------------------------------------------------------------------
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Public state & SSE
+  app.get('/api/state', (_req: Request, res: Response) => {
+    res.json(publicSnapshot());
+  });
+
+  app.get('/api/tally/stream', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    res.write(`data: ${JSON.stringify(publicSnapshot())}\n\n`);
+    sseClients.add(res);
+
+    const ping = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(ping);
+        sseClients.delete(res);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(ping);
+      sseClients.delete(res);
+    });
+  });
+
+  // Public blockchain integrity audit
+  app.get('/api/blockchain/verify', (_req: Request, res: Response) => {
+    const sorted = [...state.blocks].sort((a, b) => a.index - b.index);
+    const verifiedAt = new Date().toISOString();
+
+    for (let i = 0; i < sorted.length; i++) {
+      const b = sorted[i];
+      if (b.index !== i) {
+        return res.json({
+          valid: false,
+          totalBlocks: sorted.length,
+          brokenAtIndex: b.index,
+          reason: `Sequence gap at block #${b.index}.`,
+          difficultyPrefix: POW_DIFFICULTY_PREFIX,
+          verifiedAt,
+        });
+      }
+      if (i === 0 && b.previousHash !== '0'.repeat(64)) {
+        return res.json({
+          valid: false,
+          totalBlocks: sorted.length,
+          brokenAtIndex: 0,
+          reason: 'Genesis block previousHash invalid.',
+          difficultyPrefix: POW_DIFFICULTY_PREFIX,
+          verifiedAt,
+        });
+      }
+      if (i > 0 && b.previousHash !== sorted[i - 1].hash) {
+        return res.json({
+          valid: false,
+          totalBlocks: sorted.length,
+          brokenAtIndex: b.index,
+          reason: `Previous hash mismatch at block #${b.index}.`,
+          difficultyPrefix: POW_DIFFICULTY_PREFIX,
+          verifiedAt,
+        });
+      }
+      const expected = sha256Hex(canonicalBlockPayload(b));
+      if (b.hash !== expected || !b.hash.startsWith(POW_DIFFICULTY_PREFIX)) {
+        return res.json({
+          valid: false,
+          totalBlocks: sorted.length,
+          brokenAtIndex: b.index,
+          reason: `Hash mismatch at block #${b.index}.`,
+          difficultyPrefix: POW_DIFFICULTY_PREFIX,
+          verifiedAt,
+        });
+      }
+    }
+
+    return res.json({
+      valid: true,
+      totalBlocks: sorted.length,
+      brokenAtIndex: null,
+      reason: null,
+      difficultyPrefix: POW_DIFFICULTY_PREFIX,
+      verifiedAt,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Admin Auth (env vars override claimed fallback hash; one-time setup)
+  // -------------------------------------------------------------------------
+  app.get('/api/admin/auth/status', (_req: Request, res: Response) => {
+    const envConfigured = Boolean(process.env.ADMIN_PASSWORD?.trim());
+    const setupRequired = !envConfigured && !state.adminAccount;
+    res.json({ setupRequired, envConfigured });
+  });
+
+  app.post('/api/admin/auth/setup', (req: Request, res: Response) => {
+    const envConfigured = Boolean(process.env.ADMIN_PASSWORD?.trim());
+    if (envConfigured || state.adminAccount) {
+      return res.status(409).json({ error: 'Administrator account is already configured.' });
+    }
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+    if (username.length < 3 || username.length > 64) {
+      return res.status(400).json({ error: 'Admin username must be 3–64 characters.' });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    }
+    state.adminAccount = {
+      username,
+      passwordHash: hashPassword(password),
+      updatedAt: new Date().toISOString(),
+    };
+    addActivity(`Administrator account "${username}" claimed`);
+    saveState();
+
+    const token = signToken({ kind: 'admin', username }, 6 * 3600);
+    return res.status(201).json({
+      token,
+      username,
+      overview: buildAdminOverview(username),
+    });
+  });
+
+  app.post('/api/admin/auth/login', (req: Request, res: Response) => {
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Enter both admin username and password.' });
+    }
+
+    const envPassword = process.env.ADMIN_PASSWORD?.trim();
+    const envUsername = process.env.ADMIN_USERNAME?.trim() || 'admin';
+
+    if (envPassword) {
+      const userOk = timingSafeTextEqual(username.toLowerCase(), envUsername.toLowerCase());
+      const passOk = timingSafeTextEqual(password, envPassword);
+      if (!userOk || !passOk) {
+        return res.status(401).json({ error: 'Invalid admin credentials.' });
+      }
+      const token = signToken({ kind: 'admin', username: envUsername }, 6 * 3600);
+      return res.json({ token, username: envUsername, overview: buildAdminOverview(envUsername) });
+    }
+
+    if (!state.adminAccount) {
+      return res.status(409).json({
+        error: 'No administrator account configured yet. Complete one-time setup first.',
+        setupRequired: true,
+      });
+    }
+
+    const userOk = timingSafeTextEqual(
+      username.toLowerCase(),
+      state.adminAccount.username.toLowerCase()
+    );
+    const passOk = verifyPassword(password, state.adminAccount.passwordHash);
+    if (!userOk || !passOk) {
+      return res.status(401).json({ error: 'Invalid admin credentials.' });
+    }
+
+    const token = signToken({ kind: 'admin', username: state.adminAccount.username }, 6 * 3600);
+    return res.json({
+      token,
+      username: state.adminAccount.username,
+      overview: buildAdminOverview(state.adminAccount.username),
+    });
+  });
+
+  app.post('/api/admin/auth/change-password', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    if (process.env.ADMIN_PASSWORD?.trim()) {
+      return res.status(400).json({
+        error: 'Admin password is controlled by ADMIN_PASSWORD in environment secrets.',
+      });
+    }
+    if (!state.adminAccount) {
+      return res.status(404).json({ error: 'Admin account not found.' });
+    }
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (!verifyPassword(currentPassword, state.adminAccount.passwordHash)) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+    }
+    state.adminAccount.passwordHash = hashPassword(newPassword);
+    state.adminAccount.updatedAt = new Date().toISOString();
+    addActivity('Admin password updated');
+    saveState();
+    return res.json({ ok: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // Admin Dashboard & Election Management
+  // -------------------------------------------------------------------------
+  app.get('/api/admin/overview', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  app.put('/api/admin/election', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    const prevStatus = state.election.status;
+    if (typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) {
+      state.election.name = req.body.name.trim().slice(0, 120);
+    }
+    if (typeof req.body?.startsAt === 'string') {
+      state.election.startsAt = req.body.startsAt.slice(0, 40);
+    }
+    if (typeof req.body?.endsAt === 'string') {
+      state.election.endsAt = req.body.endsAt.slice(0, 40);
+    }
+    if (req.body?.status === 'draft' || req.body?.status === 'open' || req.body?.status === 'closed') {
+      state.election.status = req.body.status;
+      if (req.body.status === 'open' && prevStatus !== 'open') {
+        state.positions = state.positions.map((p) => ({ ...p, status: 'open' }));
+        addActivity('Election opened');
+      } else if (req.body.status === 'closed' && prevStatus !== 'closed') {
+        state.positions = state.positions.map((p) => ({ ...p, status: 'closed' }));
+        addActivity('Election closed');
+      }
+    } else {
+      addActivity(`Updated election "${state.election.name}"`);
+    }
+
+    state.election.updatedAt = new Date().toISOString();
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  app.post('/api/admin/positions', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    const title = String(req.body?.title || '').trim().slice(0, 120);
+    const seats = String(req.body?.seats || 'One per class').trim().slice(0, 80);
+    const positionType = String(req.body?.positionType || 'Class representative') as PositionType;
+    const rawFacs: unknown[] = Array.isArray(req.body?.faculties) ? req.body.faculties : ['BIT'];
+    const faculties = rawFacs.filter((f: unknown): f is Faculty => FACULTIES.has(f as Faculty));
+    if (title.length < 3 || !POSITION_TYPES.has(positionType) || faculties.length === 0) {
+      return res.status(400).json({ error: 'Provide a valid position title, type, and faculty.' });
+    }
+
+    const pos: ElectionPosition = {
+      id: `pos_${crypto.randomBytes(4).toString('hex')}`,
+      title,
+      seats,
+      positionType,
+      faculties,
+      status: state.election.status === 'closed' ? 'closed' : 'open',
+    };
+    state.positions.push(pos);
+    addActivity(`Added position "${title}"`);
+    saveState();
+    broadcastUpdate();
+    return res.status(201).json(buildAdminOverview(admin.username));
+  });
+
+  app.patch('/api/admin/positions/:positionId', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const pos = state.positions.find((p) => p.id === req.params.positionId);
+    if (!pos) return res.status(404).json({ error: 'Position not found.' });
+    if (req.body?.status === 'open' || req.body?.status === 'closed') {
+      pos.status = req.body.status;
+      addActivity(`Position "${pos.title}" set to ${pos.status}`);
+    }
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  app.delete('/api/admin/positions/:positionId', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const before = state.positions.length;
+    state.positions = state.positions.filter((p) => p.id !== req.params.positionId);
+    if (state.positions.length !== before) {
+      addActivity('Removed election position');
+    }
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  // Load sample election candidates so admin can preview BIT / BBA / BHM races immediately
+  app.post('/api/admin/sample/load', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    if (state.candidates.length === 0) {
+      const sampleDefs: Array<{
+        name: string;
+        faculty: Faculty;
+        positionType: PositionType;
+        semester: number | null;
+      }> = [
+        { name: 'Aarav Adhikari', faculty: 'BIT', positionType: 'Class representative', semester: 5 },
+        { name: 'Prakriti Sharma', faculty: 'BIT', positionType: 'Class representative', semester: 5 },
+        { name: 'Bibek Karki', faculty: 'BIT', positionType: 'Class representative', semester: 5 },
+        { name: 'Rohan Thapa', faculty: 'BIT', positionType: 'Faculty representative, boy', semester: null },
+        { name: 'Sujan Rai', faculty: 'BIT', positionType: 'Faculty representative, boy', semester: null },
+        { name: 'Anjali Poudel', faculty: 'BIT', positionType: 'Faculty representative, girl', semester: null },
+        { name: 'Sneha Gurung', faculty: 'BIT', positionType: 'Faculty representative, girl', semester: null },
+        { name: 'Nabin Tamang', faculty: 'BBA', positionType: 'Class representative', semester: 1 },
+        { name: 'Kritika Basnet', faculty: 'BBA', positionType: 'Class representative', semester: 1 },
+        { name: 'Sagar Bhattarai', faculty: 'BHM', positionType: 'Class representative', semester: 1 },
+        { name: 'Puja Limbu', faculty: 'BHM', positionType: 'Class representative', semester: 1 },
+      ];
+      const nowIso = new Date().toISOString();
+      for (const def of sampleDefs) {
+        state.candidates.push({
+          id: `cand_${crypto.randomBytes(5).toString('hex')}`,
+          ...def,
+          photoUrl: '',
+          votes: 0,
+          createdAt: nowIso,
+        });
+      }
+      addActivity(`Loaded ${sampleDefs.length} sample candidates across BIT, BBA, BHM`);
+    }
+
+    if (state.positions.length === 0) {
+      state.positions = defaultPositions();
+    }
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  // -------------------------------------------------------------------------
+  // Admin Voters CRUD & CSV Import
+  // -------------------------------------------------------------------------
+  app.get('/api/admin/voters/next-id', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    let previewSeq = state.nextStudentSeq;
+    let candidateId = formatStudentId(previewSeq);
+    while (state.voters.some((v) => v.studentId === candidateId)) {
+      previewSeq += 1;
+      candidateId = formatStudentId(previewSeq);
+    }
+    return res.json({
+      studentId: candidateId,
+      temporaryPassword: generateTempPassword(),
+    });
+  });
+
+  app.post('/api/admin/voters', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    const fullName = String(req.body?.fullName || '').trim().slice(0, 100);
+    const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 160);
+    const faculty = String(req.body?.faculty || 'BIT').trim().toUpperCase() as Faculty;
+    const semester = Math.max(1, Math.min(8, Number(req.body?.semester) || 1));
+    let studentId = String(req.body?.studentId || '').trim().toUpperCase().slice(0, 32);
+    const suppliedPassword = String(req.body?.password || '').trim();
+
+    if (fullName.length < 2) return res.status(400).json({ error: 'Full name is required.' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Enter a valid college email address.' });
+    }
+    if (!FACULTIES.has(faculty)) {
+      return res.status(400).json({ error: 'Faculty must be BIT, BBA, or BHM.' });
+    }
+    if (semester > FACULTY_MAX_SEMESTER[faculty]) {
+      return res.status(400).json({
+        error: `${faculty} has semesters 1–${FACULTY_MAX_SEMESTER[faculty]}.`,
+      });
+    }
+    if (state.voters.some((v) => v.email === email)) {
+      return res.status(409).json({ error: 'A voter with this email address already exists.' });
+    }
+    if (!studentId || !/^[A-Z0-9-]+$/.test(studentId)) {
+      studentId = allocateNextStudentId();
+    } else if (state.voters.some((v) => v.studentId === studentId)) {
+      return res.status(409).json({ error: `Student ID ${studentId} is already in use.` });
+    }
+
+    const tempPassword =
+      suppliedPassword.length >= 6 ? suppliedPassword.slice(0, 64) : generateTempPassword();
+    const nowIso = new Date().toISOString();
+    const voter: StoredVoter = {
+      id: `v_${crypto.randomBytes(6).toString('hex')}`,
+      studentId,
+      fullName,
+      email,
+      faculty,
+      semester,
+      passwordHash: hashPassword(tempPassword),
+      status: 'pending',
+      faceEnrolled: false,
+      faceDescriptorHash: '',
+      faceTemplate: [],
+      votedRaceKeys: [],
+      createdAt: nowIso,
+    };
+
+    state.voters.unshift(voter);
+    addActivity(`Added voter ${studentId} (${faculty} sem ${semester})`);
+    saveState();
+    broadcastUpdate();
+
+    return res.status(201).json({
+      slip: {
+        studentId: voter.studentId,
+        fullName: voter.fullName,
+        email: voter.email,
+        faculty: voter.faculty,
+        semester: voter.semester,
+        temporaryPassword: tempPassword,
+        issuedAt: nowIso,
+      },
+      overview: buildAdminOverview(admin.username),
+    });
+  });
+
+  app.post('/api/admin/voters/import-csv', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    const csvText = String(req.body?.csv || '');
+    if (!csvText.trim()) return res.status(400).json({ error: 'CSV file is empty.' });
+
+    const lines = csvText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return res.status(400).json({ error: 'No voter rows found.' });
+
+    const slips: Array<{
+      studentId: string;
+      fullName: string;
+      email: string;
+      faculty: Faculty;
+      semester: number;
+      temporaryPassword: string;
+      issuedAt: string;
+    }> = [];
+    const skipped: string[] = [];
+
+    for (let i = 0; i < lines.length && i < 200; i++) {
+      const line = lines[i];
+      const cols = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+      if (i === 0 && /name/i.test(cols[0]) && /email/i.test(cols[1] || '')) {
+        continue; // Skip header row
+      }
+      const fullName = (cols[0] || '').slice(0, 100);
+      const email = (cols[1] || '').toLowerCase().slice(0, 160);
+      const facRaw = (cols[2] || 'BIT').toUpperCase() as Faculty;
+      const semNum = Math.max(1, Math.min(8, Number(cols[3]) || 1));
+
+      if (
+        fullName.length < 2 ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        !FACULTIES.has(facRaw) ||
+        state.voters.some((v) => v.email === email)
+      ) {
+        skipped.push(line.slice(0, 60));
+        continue;
+      }
+
+      const studentId = cols[4] && /^[A-Z0-9-]+$/i.test(cols[4])
+        ? cols[4].toUpperCase()
+        : allocateNextStudentId();
+      if (state.voters.some((v) => v.studentId === studentId)) {
+        skipped.push(studentId);
+        continue;
+      }
+      const tempPassword = generateTempPassword();
+      const nowIso = new Date().toISOString();
+      state.voters.unshift({
+        id: `v_${crypto.randomBytes(6).toString('hex')}`,
+        studentId,
+        fullName,
+        email,
+        faculty: facRaw,
+        semester: Math.min(semNum, FACULTY_MAX_SEMESTER[facRaw]),
+        passwordHash: hashPassword(tempPassword),
+        status: 'pending',
+        faceEnrolled: false,
+        faceDescriptorHash: '',
+        faceTemplate: [],
+        votedRaceKeys: [],
+        createdAt: nowIso,
+      });
+      slips.push({
+        studentId,
+        fullName,
+        email,
+        faculty: facRaw,
+        semester: Math.min(semNum, FACULTY_MAX_SEMESTER[facRaw]),
+        temporaryPassword: tempPassword,
+        issuedAt: nowIso,
+      });
+    }
+
+    if (slips.length > 0) {
+      addActivity(`${slips.length} voter${slips.length === 1 ? '' : 's'} imported via CSV`);
+      saveState();
+      broadcastUpdate();
+    }
+
+    return res.json({
+      importedCount: slips.length,
+      skippedCount: skipped.length,
+      slips,
+      overview: buildAdminOverview(admin.username),
+    });
+  });
+
+  app.patch('/api/admin/voters/:voterId', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const voter = state.voters.find((v) => v.id === req.params.voterId);
+    if (!voter) return res.status(404).json({ error: 'Voter not found.' });
+
+    if (typeof req.body?.fullName === 'string' && req.body.fullName.trim().length >= 2) {
+      voter.fullName = req.body.fullName.trim().slice(0, 100);
+    }
+    if (typeof req.body?.email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(req.body.email.trim())) {
+      voter.email = req.body.email.trim().toLowerCase().slice(0, 160);
+    }
+    if (typeof req.body?.faculty === 'string' && FACULTIES.has(req.body.faculty as Faculty)) {
+      voter.faculty = req.body.faculty as Faculty;
+    }
+    if (req.body?.semester !== undefined) {
+      voter.semester = Math.max(1, Math.min(FACULTY_MAX_SEMESTER[voter.faculty], Number(req.body.semester) || 1));
+    }
+    if (req.body?.status === 'verified' || req.body?.status === 'pending' || req.body?.status === 'deactivated') {
+      voter.status = req.body.status;
+      addActivity(`Voter ${voter.studentId} marked ${req.body.status}`);
+    }
+    if (req.body?.resetFace === true) {
+      voter.faceEnrolled = false;
+      voter.faceDescriptorHash = '';
+      voter.faceTemplate = [];
+      voter.faceEdgeTemplate = undefined;
+      voter.faceAngleTemplates = undefined;
+      voter.faceVersion = undefined;
+      if (voter.status === 'verified') voter.status = 'pending';
+      addActivity(`Cleared face profile for ${voter.studentId}`);
+    }
+
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  app.post('/api/admin/voters/:voterId/reset-password', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const voter = state.voters.find((v) => v.id === req.params.voterId);
+    if (!voter) return res.status(404).json({ error: 'Voter not found.' });
+
+    const tempPassword = generateTempPassword();
+    voter.passwordHash = hashPassword(tempPassword);
+    addActivity(`Reset password for ${voter.studentId}`);
+    saveState();
+
+    return res.json({
+      slip: {
+        studentId: voter.studentId,
+        fullName: voter.fullName,
+        email: voter.email,
+        faculty: voter.faculty,
+        semester: voter.semester,
+        temporaryPassword: tempPassword,
+        issuedAt: new Date().toISOString(),
+      },
+      overview: buildAdminOverview(admin.username),
+    });
+  });
+
+  app.delete('/api/admin/voters/:voterId', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const found = state.voters.find((v) => v.id === req.params.voterId);
+    state.voters = state.voters.filter((v) => v.id !== req.params.voterId);
+    if (found) addActivity(`Removed voter ${found.studentId}`);
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  // -------------------------------------------------------------------------
+  // Admin Candidates CRUD
+  // -------------------------------------------------------------------------
+  app.post('/api/admin/candidates', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    const name = String(req.body?.name || '').trim().slice(0, 100);
+    const faculty = String(req.body?.faculty || 'BIT').toUpperCase() as Faculty;
+    const positionType = String(req.body?.positionType || 'Class representative') as PositionType;
+    const semester =
+      positionType === 'Class representative'
+        ? Math.max(1, Math.min(FACULTY_MAX_SEMESTER[faculty] || 8, Number(req.body?.semester) || 1))
+        : null;
+    const photoUrl = isSafePhotoUrl(req.body?.photoUrl);
+    const party = String(req.body?.party || '').trim().slice(0, 50);
+    const slogan = String(req.body?.slogan || '').trim().slice(0, 120);
+
+    if (name.length < 2) return res.status(400).json({ error: 'Candidate name is required.' });
+    if (!FACULTIES.has(faculty)) return res.status(400).json({ error: 'Select BIT, BBA, or BHM.' });
+    if (!POSITION_TYPES.has(positionType)) return res.status(400).json({ error: 'Select a valid position.' });
+
+    const cand: CandidateRecord = {
+      id: `cand_${crypto.randomBytes(5).toString('hex')}`,
+      name,
+      faculty,
+      positionType,
+      semester,
+      photoUrl,
+      party: party || undefined,
+      slogan: slogan || undefined,
+      votes: 0,
+      createdAt: new Date().toISOString(),
+    };
+    state.candidates.unshift(cand);
+    addActivity(`Added candidate ${name} (${candidateBadge(cand)})`);
+    saveState();
+    broadcastUpdate();
+    return res.status(201).json(buildAdminOverview(admin.username));
+  });
+
+  app.patch('/api/admin/candidates/:candidateId', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const cand = state.candidates.find((c) => c.id === req.params.candidateId);
+    if (!cand) return res.status(404).json({ error: 'Candidate not found.' });
+
+    if (typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) {
+      cand.name = req.body.name.trim().slice(0, 100);
+    }
+    if (typeof req.body?.faculty === 'string' && FACULTIES.has(req.body.faculty as Faculty)) {
+      cand.faculty = req.body.faculty as Faculty;
+    }
+    if (typeof req.body?.positionType === 'string' && POSITION_TYPES.has(req.body.positionType as PositionType)) {
+      cand.positionType = req.body.positionType as PositionType;
+    }
+    cand.semester =
+      cand.positionType === 'Class representative'
+        ? Math.max(1, Math.min(FACULTY_MAX_SEMESTER[cand.faculty], Number(req.body?.semester ?? cand.semester) || 1))
+        : null;
+    if (typeof req.body?.photoUrl === 'string') {
+      cand.photoUrl = isSafePhotoUrl(req.body.photoUrl);
+    }
+    if (typeof req.body?.party === 'string') {
+      const p = req.body.party.trim().slice(0, 50);
+      cand.party = p || undefined;
+    }
+    if (typeof req.body?.slogan === 'string') {
+      const s = req.body.slogan.trim().slice(0, 120);
+      cand.slogan = s || undefined;
+    }
+
+    addActivity(`Updated candidate ${cand.name}`);
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  app.delete('/api/admin/candidates/:candidateId', (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const found = state.candidates.find((c) => c.id === req.params.candidateId);
+    state.candidates = state.candidates.filter((c) => c.id !== req.params.candidateId);
+    if (found) addActivity(`Removed candidate ${found.name}`);
+    saveState();
+    broadcastUpdate();
+    return res.json(buildAdminOverview(admin.username));
+  });
+
+  // -------------------------------------------------------------------------
+  // AI Results Assistant (Page 15) — Server-side Gemini Interactions API
+  // -------------------------------------------------------------------------
+  app.post('/api/admin/results-assistant', async (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    const question = String(req.body?.question || '').trim().slice(0, 400);
+    if (!question) return res.status(400).json({ error: 'Ask a question about the live results.' });
+
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      return res.status(503).json({
+        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+
+    // Build compact structured snapshot of live results (zero voter PII!)
+    const activeVoters = state.voters.filter((v) => v.status !== 'deactivated');
+    const summary = {
+      election: {
+        name: state.election.name,
+        status: state.election.status,
+      },
+      registeredVotersTotal: activeVoters.length,
+      registeredByFaculty: {
+        BIT: activeVoters.filter((v) => v.faculty === 'BIT').length,
+        BBA: activeVoters.filter((v) => v.faculty === 'BBA').length,
+        BHM: activeVoters.filter((v) => v.faculty === 'BHM').length,
+      },
+      uniqueVotersWhoCastAtLeastOneBallot: activeVoters.filter((v) => v.votedRaceKeys.length > 0).length,
+      totalBallotsCast: state.blocks.filter((b) => b.index > 0).length,
+      ballotsByFaculty: {
+        BIT: state.blocks.filter((b) => b.index > 0 && b.faculty === 'BIT').length,
+        BBA: state.blocks.filter((b) => b.index > 0 && b.faculty === 'BBA').length,
+        BHM: state.blocks.filter((b) => b.index > 0 && b.faculty === 'BHM').length,
+      },
+      candidates: state.candidates.map((c) => ({
+        name: c.name,
+        faculty: c.faculty,
+        position: c.positionType,
+        semester: c.semester,
+        votes: c.votes,
+      })),
+    };
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are the concise, factual Election Results Assistant for Balmiki Lincoln College (Birtamode, Jhapa). Answer using ONLY the provided live JSON election snapshot. Keep answers clear, direct, and under 3 sentences. Never invent numbers or candidate names.',
+        input: `Live election data:\n${JSON.stringify(summary)}\n\nAdmin question: ${question}`,
+        store: false,
+      });
+
+      const answer = interaction.output_text?.trim();
+      if (!answer) {
+        return res.status(502).json({ error: 'The assistant returned an empty response.' });
+      }
+      return res.json({ answer });
+    } catch (err) {
+      console.error('Gemini results assistant error:', err);
+      return res.status(502).json({
+        error: 'Could not reach the results assistant right now. Verify GEMINI_API_KEY in Settings > Secrets and try again.',
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Voter Login, Eligible Races, Face Verification, OTP & Ballot Casting
+  // -------------------------------------------------------------------------
+  app.post('/api/voter/login', (req: Request, res: Response) => {
+    const identifier = String(req.body?.identifier || '').trim();
+    const password = String(req.body?.password || '');
+    if (!identifier || !password) {
+      return res.status(400).json({ error: 'Enter your Student ID (or email) and password.' });
+    }
+
+    const voter = state.voters.find(
+      (v) =>
+        v.studentId.toUpperCase() === identifier.toUpperCase() ||
+        v.email.toLowerCase() === identifier.toLowerCase()
+    );
+
+    if (!voter || !verifyPassword(password, voter.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid Student ID or password.' });
+    }
+    if (voter.status === 'deactivated') {
+      return res.status(403).json({ error: 'This voter account has been deactivated by the administrator.' });
+    }
+
+    const token = signToken({ kind: 'voter', voterId: voter.id }, 4 * 3600);
+    return res.json({
+      token,
+      voter: sanitizeVoter(voter),
+      expiresAt: new Date(Date.now() + 4 * 3600 * 1000).toISOString(),
+    });
+  });
+
+  app.get('/api/voter/races', (req: Request, res: Response) => {
+    const voter = requireVoter(req);
+    if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
+
+    const raceDefs: Array<{
+      positionType: PositionType;
+      title: string;
+      semester: number | null;
+    }> = [
+      {
+        positionType: 'Class representative',
+        title: `${voter.faculty} semester ${voter.semester} CR`,
+        semester: voter.semester,
+      },
+      {
+        positionType: 'Faculty representative, boy',
+        title: `${voter.faculty} faculty representative, boy`,
+        semester: null,
+      },
+      {
+        positionType: 'Faculty representative, girl',
+        title: `${voter.faculty} faculty representative, girl`,
+        semester: null,
+      },
+    ];
+
+    const races = raceDefs.map((def) => {
+      const raceKey = makeRaceKey(voter.faculty, def.positionType, def.semester);
+      const matchingCands = state.candidates.filter(
+        (c) =>
+          c.faculty === voter.faculty &&
+          c.positionType === def.positionType &&
+          (def.positionType !== 'Class representative' || c.semester === voter.semester)
+      );
+      return {
+        raceKey,
+        title: def.title,
+        positionType: def.positionType,
+        faculty: voter.faculty,
+        semester: def.semester,
+        voted: voter.votedRaceKeys.includes(raceKey),
+        status: state.election.status === 'open' ? 'open' : 'closed',
+        // Secret ballot: NEVER send candidate vote counts to the voter portal
+        candidates: matchingCands.map((c) => ({
+          id: c.id,
+          name: c.name,
+          faculty: c.faculty,
+          positionType: c.positionType,
+          semester: c.semester,
+          photoUrl: c.photoUrl,
+          party: c.party,
+          slogan: c.slogan,
+          badge: candidateBadge(c),
+        })),
+      };
+    });
+
+    return res.json({
+      election: state.election,
+      voter: sanitizeVoter(voter),
+      races,
+    });
+  });
+
+  const REQUIRED_FACE_POSES = ['center', 'left', 'right', 'up', 'down'] as const;
+  type ServerFacePose = (typeof REQUIRED_FACE_POSES)[number];
+
+  const isValidDescriptor64 = (vec: unknown): vec is number[] =>
+    Array.isArray(vec) &&
+    vec.length === 64 &&
+    vec.every((n) => typeof n === 'number' && Number.isFinite(n));
+
+  const validateAndNormalizeAngles = (
+    raw: unknown
+  ): Partial<Record<ServerFacePose, number[]>> | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const out: Partial<Record<ServerFacePose, number[]>> = {};
+    for (const pose of REQUIRED_FACE_POSES) {
+      const vec = obj[pose];
+      if (!isValidDescriptor64(vec)) return null;
+      out[pose] = vec.map((n) => Number(n.toFixed(5)));
+    }
+    return out;
+  };
+
+  const verifyFivePoseLiveness = (
+    body: Record<string, unknown>
+  ): { ok: true; angleDescriptors: Partial<Record<ServerFacePose, number[]>> } | { ok: false; error: string } => {
+    const poses = body?.posesCompleted;
+    if (
+      !Array.isArray(poses) ||
+      !REQUIRED_FACE_POSES.every((p) => poses.includes(p))
+    ) {
+      return {
+        ok: false,
+        error: 'Complete all 5 head poses (center, left, right, up, and down) to pass liveness verification.',
+      };
+    }
+
+    const angles = validateAndNormalizeAngles(body?.angleDescriptors);
+    if (!angles || !angles.center) {
+      return { ok: false, error: 'Missing angle descriptors from the 5-pose scan.' };
+    }
+
+    const motionScore = Number(body?.motionScore);
+    if (!Number.isFinite(motionScore) || motionScore < 0.01) {
+      return {
+        ok: false,
+        error: 'Insufficient head movement detected. Slowly turn left, right, up, and down.',
+      };
+    }
+
+    // Reject static-photo / replayed identical frames
+    let maxPoseDelta = 0;
+    for (const pose of ['left', 'right', 'up', 'down'] as const) {
+      const side = angles[pose];
+      if (side) {
+        const delta = 1 - cosineSimilarity(angles.center, side);
+        if (delta > maxPoseDelta) maxPoseDelta = delta;
+      }
+    }
+    if (maxPoseDelta < 0.012) {
+      return {
+        ok: false,
+        error: 'Head turns looked too static. Please physically turn your head in good lighting.',
+      };
+    }
+
+    return { ok: true, angleDescriptors: angles };
+  };
+
+  const computeFaceMatchScore = (
+    stored: StoredVoter,
+    liveCenter: number[],
+    liveEdge: number[] | null,
+    liveAngles?: Partial<Record<ServerFacePose, number[]>>
+  ): { finalSim: number; centerSim: number; isV2: boolean } => {
+    const centerSim = cosineSimilarity(stored.faceTemplate, liveCenter);
+    if (
+      stored.faceVersion === 2 &&
+      stored.faceEdgeTemplate?.length === 64 &&
+      stored.faceAngleTemplates &&
+      liveEdge &&
+      liveAngles
+    ) {
+      const edgeSim = cosineSimilarity(stored.faceEdgeTemplate, liveEdge);
+      const angleScores: number[] = [];
+      for (const pose of ['left', 'right', 'up', 'down'] as const) {
+        const s = stored.faceAngleTemplates[pose];
+        const l = liveAngles[pose];
+        if (s && s.length === 64 && l && l.length === 64) {
+          angleScores.push(cosineSimilarity(s, l));
+        }
+      }
+      const multiAngleSim =
+        angleScores.length > 0
+          ? angleScores.reduce((acc, v) => acc + v, 0) / angleScores.length
+          : centerSim;
+      return {
+        finalSim: centerSim * 0.45 + edgeSim * 0.3 + multiAngleSim * 0.25,
+        centerSim,
+        isV2: true,
+      };
+    }
+    return { finalSim: centerSim, centerSim, isV2: false };
+  };
+
+  app.post('/api/voter/face/enroll', (req: Request, res: Response) => {
+    const voter = requireVoter(req);
+    if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
+
+    // Strict Face ID lock: once enrolled, a voter cannot swap their face without Admin reset
+    if (voter.faceEnrolled && voter.faceTemplate.length === 64) {
+      return res.status(403).json({
+        error:
+          'Your Face ID is already locked to this account. Ask an election administrator to reset it if you need to re-enroll.',
+      });
+    }
+
+    const descriptor = req.body?.descriptor;
+    if (!isValidDescriptor64(descriptor)) {
+      return res.status(400).json({ error: 'Invalid facial descriptor.' });
+    }
+    const mag = Math.sqrt(descriptor.reduce((acc, v) => acc + v * v, 0));
+    if (mag < 0.2) {
+      return res.status(400).json({ error: 'Face signal too weak. Ensure good front lighting.' });
+    }
+
+    const method = req.body?.method === 'photo_fallback' ? 'photo_fallback' : 'liveness_5pose';
+    let verifiedAngles: Partial<Record<ServerFacePose, number[]>> | undefined;
+
+    if (method === 'liveness_5pose') {
+      const liveCheck = verifyFivePoseLiveness(req.body || {});
+      if (!liveCheck.ok) {
+        return res.status(400).json({ error: liveCheck.error });
+      }
+      verifiedAngles = liveCheck.angleDescriptors;
+    }
+
+    const edgeDescriptor = isValidDescriptor64(req.body?.edgeDescriptor)
+      ? req.body.edgeDescriptor.map((n: number) => Number(n.toFixed(5)))
+      : undefined;
+
+    // Cross-profile duplicate face blocking: one person cannot register on multiple voter IDs
+    for (const other of state.voters) {
+      if (other.id === voter.id || !other.faceEnrolled || other.faceTemplate.length !== 64) {
+        continue;
+      }
+      const check = computeFaceMatchScore(other, descriptor, edgeDescriptor || null, verifiedAngles);
+      const isDuplicate = check.isV2
+        ? check.finalSim >= 0.88 && check.centerSim >= 0.88
+        : check.centerSim >= 0.90;
+      if (isDuplicate) {
+        addActivity(`Blocked duplicate Face ID registration attempt on ${voter.studentId}`);
+        saveState();
+        return res.status(409).json({
+          error:
+            'This Face ID is already registered to another student profile. Each person can only enroll and vote under one account.',
+        });
+      }
+    }
+
+    voter.faceTemplate = descriptor.map((n) => Number(n.toFixed(5)));
+    voter.faceEdgeTemplate = edgeDescriptor;
+    voter.faceAngleTemplates = verifiedAngles;
+    voter.faceVersion = verifiedAngles && edgeDescriptor ? 2 : 1;
+    voter.faceDescriptorHash = sha256Hex(
+      `${voter.id}:${voter.faceVersion}:${JSON.stringify(voter.faceTemplate)}:${JSON.stringify(
+        voter.faceEdgeTemplate || []
+      )}:${JSON.stringify(voter.faceAngleTemplates || {})}`
+    );
+    voter.faceEnrolled = true;
+    voter.status = 'verified';
+    addActivity(
+      voter.faceVersion === 2
+        ? `5-angle Face ID locked for ${voter.studentId}`
+        : `Face ID locked for ${voter.studentId}`
+    );
+    saveState();
+    broadcastUpdate();
+
+    const faceProofToken = signToken({ kind: 'face_proof', voterId: voter.id, similarity: 1 }, 15 * 60);
+    return res.json({
+      ok: true,
+      voter: sanitizeVoter(voter),
+      similarity: 100,
+      faceVersion: voter.faceVersion,
+      faceProofToken,
+    });
+  });
+
+  app.post('/api/voter/face/verify', (req: Request, res: Response) => {
+    const voter = requireVoter(req);
+    if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
+
+    if (!voter.faceEnrolled || voter.faceTemplate.length !== 64) {
+      return res.status(409).json({
+        error: 'No Face ID registered yet. Complete your one-time face enrollment first.',
+      });
+    }
+    const descriptor = req.body?.descriptor;
+    if (!isValidDescriptor64(descriptor)) {
+      return res.status(400).json({ error: 'Invalid live facial descriptor.' });
+    }
+
+    const method = req.body?.method === 'photo_fallback' ? 'photo_fallback' : 'liveness_5pose';
+
+    // Never allow a static uploaded photo to bypass an enrolled 5-angle live Face ID
+    if (voter.faceVersion === 2 && method === 'photo_fallback') {
+      return res.status(403).json({
+        matched: false,
+        error: 'This profile requires a live 5-angle camera Face ID scan. Static photo upload is disabled.',
+      });
+    }
+
+    let liveAngles: Partial<Record<ServerFacePose, number[]>> | undefined;
+    if (method === 'liveness_5pose') {
+      const liveCheck = verifyFivePoseLiveness(req.body || {});
+      if (!liveCheck.ok) {
+        return res.status(403).json({ matched: false, error: liveCheck.error });
+      }
+      liveAngles = liveCheck.angleDescriptors;
+    }
+
+    const liveEdge = isValidDescriptor64(req.body?.edgeDescriptor)
+      ? req.body.edgeDescriptor
+      : null;
+
+    const own = computeFaceMatchScore(voter, descriptor, liveEdge, liveAngles);
+    const finalSim = own.finalSim;
+    const passed = own.isV2
+      ? finalSim >= 0.82 && own.centerSim >= 0.80
+      : own.centerSim >= 0.84;
+
+    // Cross-profile check: find if the live face matches a DIFFERENT enrolled voter strongly
+    let bestOtherSim = -1;
+    for (const other of state.voters) {
+      if (other.id === voter.id || !other.faceEnrolled || other.faceTemplate.length !== 64) {
+        continue;
+      }
+      const otherScore = computeFaceMatchScore(other, descriptor, liveEdge, liveAngles);
+      if (otherScore.finalSim > bestOtherSim) {
+        bestOtherSim = otherScore.finalSim;
+      }
+    }
+
+    if (bestOtherSim >= 0.84 && bestOtherSim > finalSim + 0.03) {
+      addActivity(`Blocked cross-profile Face ID attempt on ${voter.studentId}`);
+      saveState();
+      return res.status(403).json({
+        matched: false,
+        similarity: Number((Math.max(0, finalSim) * 100).toFixed(1)),
+        error:
+          'This Face ID belongs to a different voter profile. Only the enrolled student can vote on this account.',
+      });
+    }
+
+    if (!passed) {
+      const simPct = Number((Math.max(0, finalSim) * 100).toFixed(1));
+      const legacyHint =
+        voter.faceVersion !== 2
+          ? ' Your saved profile uses an older scan format — ask the Admin to click "Reset Face ID" in Manage voters → Edit voter so you can re-enroll with the new 5-angle scanner.'
+          : ' Try even front lighting and center your face inside the dashed oval.';
+      return res.status(403).json({
+        matched: false,
+        similarity: simPct,
+        error: `Face did not match (${simPct}%).${legacyHint}`,
+      });
+    }
+
+    const faceProofToken = signToken(
+      { kind: 'face_proof', voterId: voter.id, similarity: finalSim },
+      15 * 60
+    );
+    return res.json({
+      matched: true,
+      similarity: Number((finalSim * 100).toFixed(1)),
+      faceProofToken,
+    });
+  });
+
+  app.post('/api/otp/send', async (req: Request, res: Response) => {
+    const voter = requireVoter(req);
+    if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
+
+    if (!isValidEmailAddress(voter.email)) {
+      return res.status(400).json({
+        error: 'No valid email address is registered on your voter profile. Contact the administrator.',
+      });
+    }
+
+    const now = Date.now();
+    const last = otpLastSent.get(voter.id) || 0;
+    if (now - last < 10_000) {
+      return res.status(429).json({ error: 'Please wait a few seconds before requesting another OTP.' });
+    }
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const challengeId = crypto.randomBytes(12).toString('hex');
+    otpChallenges.set(challengeId, {
+      otpHash: hashOtp(otp, challengeId),
+      voterId: voter.id,
+      email: voter.email,
+      expiresAt: now + 5 * 60 * 1000,
+      attempts: 0,
+      used: false,
+    });
+    otpLastSent.set(voter.id, now);
+
+    // Mask email for UI (st•••@example.com)
+    const [local, domain] = voter.email.split('@');
+    const maskedEmail = `${local.slice(0, 2)}${'•'.repeat(Math.max(3, Math.min(5, local.length - 2)))}@${domain}`;
+
+    if (isSmtpConfigured()) {
+      try {
+        await sendRealOtpEmail(voter.email, voter.fullName, otp);
+        return res.json({
+          challengeId,
+          maskedEmail,
+          deliveryMode: 'smtp',
+          expiresInSeconds: 300,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('SMTP dispatch failed:', message);
+        return res.status(502).json({
+          error:
+            'Could not send OTP email with the current SMTP settings. Check SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, and SMTP_FROM (must be a valid email address) in Settings > Secrets.',
+        });
+      }
+    }
+
+    return res.json({
+      challengeId,
+      maskedEmail,
+      deliveryMode: 'preview',
+      previewCode: otp,
+      expiresInSeconds: 300,
+    });
+  });
+
+  app.post('/api/otp/verify', (req: Request, res: Response) => {
+    const voter = requireVoter(req);
+    if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
+
+    const challengeId = String(req.body?.challengeId || '');
+    const code = String(req.body?.code || '').trim();
+    if (!challengeId || !/^\d{6}$/.test(code)) {
+      return res.status(400).json({ error: 'Enter the 6-digit one-time password.' });
+    }
+
+    const ch = otpChallenges.get(challengeId);
+    if (!ch || ch.voterId !== voter.id) {
+      return res.status(400).json({ error: 'OTP session not found. Click Resend OTP.' });
+    }
+    if (ch.used) return res.status(400).json({ error: 'This OTP was already used.' });
+    if (ch.expiresAt < Date.now()) {
+      otpChallenges.delete(challengeId);
+      return res.status(400).json({ error: 'OTP expired. Click Resend OTP.' });
+    }
+
+    ch.attempts += 1;
+    if (ch.attempts > 5) {
+      otpChallenges.delete(challengeId);
+      return res.status(429).json({ error: 'Too many incorrect attempts. Request a new OTP.' });
+    }
+
+    if (!timingSafeTextEqual(hashOtp(code, challengeId), ch.otpHash)) {
+      return res.status(400).json({ error: 'Incorrect OTP code. Please try again.' });
+    }
+
+    ch.used = true;
+    otpChallenges.delete(challengeId);
+    const otpProofToken = signToken({ kind: 'otp_proof', voterId: voter.id }, 15 * 60);
+    return res.json({ verified: true, otpProofToken });
+  });
+
+  app.post('/api/voter/vote', (req: Request, res: Response) => {
+    const voter = requireVoter(req);
+    if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
+
+    if (state.election.status !== 'open') {
+      return res.status(400).json({ error: 'Voting is currently closed.' });
+    }
+
+    const raceKey = String(req.body?.raceKey || '');
+    const candidateId = String(req.body?.candidateId || '');
+    const faceProofToken = String(req.body?.faceProofToken || '');
+    const otpProofToken = String(req.body?.otpProofToken || '');
+
+    const faceProof = verifyToken<{ kind?: string; voterId?: string }>(faceProofToken);
+    if (!faceProof || faceProof.kind !== 'face_proof' || faceProof.voterId !== voter.id) {
+      return res.status(403).json({ error: 'Face verification is required before casting your vote.' });
+    }
+
+    const otpProof = verifyToken<{ kind?: string; voterId?: string }>(otpProofToken);
+    if (!otpProof || otpProof.kind !== 'otp_proof' || otpProof.voterId !== voter.id) {
+      return res.status(403).json({ error: 'Email OTP verification is required before casting your vote.' });
+    }
+
+    if (voter.votedRaceKeys.includes(raceKey)) {
+      return res.status(409).json({ error: 'You have already voted for this position.' });
+    }
+
+    const candidate = state.candidates.find((c) => c.id === candidateId);
+    if (!candidate) return res.status(404).json({ error: 'Candidate not found.' });
+
+    const expectedRaceKey = makeRaceKey(candidate.faculty, candidate.positionType, candidate.semester);
+    if (expectedRaceKey !== raceKey || candidate.faculty !== voter.faculty) {
+      return res.status(403).json({ error: 'You are not eligible to vote in this race.' });
+    }
+    if (candidate.positionType === 'Class representative' && candidate.semester !== voter.semester) {
+      return res.status(403).json({ error: 'You may only vote for your own semester class representative.' });
+    }
+
+    const prevBlock = state.blocks[state.blocks.length - 1];
+    const voterCommitment = sha256Hex(`${SESSION_SECRET}:${voter.id}:${raceKey}:${voter.studentId}`);
+    const block = mineBlock({
+      index: prevBlock.index + 1,
+      timestampIso: new Date().toISOString(),
+      raceKey,
+      faculty: candidate.faculty,
+      positionType: candidate.positionType,
+      candidateId: candidate.id,
+      voterCommitment,
+      previousHash: prevBlock.hash,
+    });
+
+    candidate.votes += 1;
+    voter.votedRaceKeys.push(raceKey);
+    state.blocks.push(block);
+    addActivity(`Sealed ballot block #${block.index} (${candidate.faculty})`);
+    saveState();
+    broadcastUpdate();
+
+    return res.status(201).json({
+      ok: true,
+      voter: sanitizeVoter(voter),
+      receipt: {
+        blockIndex: block.index,
+        blockHash: block.hash,
+        previousHash: block.previousHash,
+        nonce: block.nonce,
+        voterCommitment: block.voterCommitment,
+        timestampIso: block.timestampIso,
+        raceTitle: candidateBadge(candidate),
+        positionType: candidate.positionType,
+      },
+    });
+  });
+
+  // Mount Vite in dev, serve dist in production
+  if (NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
+      appType: 'spa',
+    });
+    // Vite 8's /@vite/client unconditionally calls transport.connect() even when
+    // hmr/ws are false, which logs "WebSocket closed without opened." behind the
+    // preview proxy. Serve the transformed client with WebSocket connect skipped
+    // while preserving all exported helpers (updateStyle, createHotContext, etc.).
+    app.get('/@vite/client', async (_req: Request, res: Response, next) => {
+      try {
+        const mod = await vite.transformRequest('/@vite/client');
+        if (!mod?.code) return next();
+        const patched = mod.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in preview proxy */'
+          )
+          .replace(
+            'setupForwardConsoleHandler(transport, forwardConsole);',
+            '/* Console WS forwarding disabled in preview proxy */'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("send was called before connect");',
+            'else return;'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("invoke was called before connect");',
+            'else return;'
+          );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.send(patched);
+      } catch {
+        return next();
+      }
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Not found' });
+      const indexFile = path.resolve(distDir, 'index.html');
+      if (!indexFile.startsWith(distDir + path.sep)) return res.status(403).end();
+      return res.sendFile(indexFile);
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Balmiki Lincoln College E-Voting server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Server boot error:', err);
+  process.exit(1);
+});

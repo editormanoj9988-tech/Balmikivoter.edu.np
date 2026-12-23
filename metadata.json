@@ -1,0 +1,6 @@
+{
+  "name": "Balmiki Lincoln College E-Voting Portal",
+  "description": "Faculty-wise blockchain electronic voting system for Balmiki Lincoln College with real-time tallying, webcam face verification, and college email OTP authentication.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

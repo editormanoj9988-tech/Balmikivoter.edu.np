@@ -1,0 +1,282 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized Balmiki Lincoln College election administrator.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["chief", "officer"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "displayName", "role", "createdAt"]
+    },
+    "Poll": {
+      "title": "Poll",
+      "description": "Faculty-wise election poll created and managed by election administrators.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "faculty": {
+          "type": "string",
+          "enum": ["BSc.CSIT", "BCA", "BBA", "BIM", "BBS", "B.Ed", "All Faculties"]
+        },
+        "position": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "open", "closed"]
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "endDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "candidates": {
+          "type": "array",
+          "description": "Bounded list of up to 10 candidate entries for this poll."
+        },
+        "totalVotes": {
+          "type": "integer"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "title",
+        "faculty",
+        "position",
+        "description",
+        "status",
+        "startDate",
+        "endDate",
+        "candidates",
+        "totalVotes",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Voter": {
+      "title": "Voter",
+      "description": "Registered Balmiki Lincoln College student voter record with PII and hashed credentials.",
+      "type": "object",
+      "properties": {
+        "voterCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "collegeEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 160
+        },
+        "faculty": {
+          "type": "string",
+          "enum": ["BSc.CSIT", "BCA", "BBA", "BIM", "BBS", "B.Ed"]
+        },
+        "rollNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "semester": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "passwordHash": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 256
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"]
+        },
+        "faceEnrolled": {
+          "type": "boolean"
+        },
+        "faceDescriptorHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "votedPollIds": {
+          "type": "array",
+          "description": "Bounded list of poll IDs the voter has already cast a ballot in (max 20)."
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "voterCode",
+        "fullName",
+        "collegeEmail",
+        "faculty",
+        "rollNo",
+        "semester",
+        "passwordHash",
+        "status",
+        "faceEnrolled",
+        "faceDescriptorHash",
+        "votedPollIds",
+        "ownerUid",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Block": {
+      "title": "Block",
+      "description": "Immutable SHA-256 Proof-of-Work ledger block recording an anonymized ballot commitment.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer"
+        },
+        "timestampIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "pollId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "faculty": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "voterCommitment": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "previousHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "nonce": {
+          "type": "integer"
+        },
+        "hash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "index",
+        "timestampIso",
+        "pollId",
+        "faculty",
+        "candidateId",
+        "voterCommitment",
+        "previousHash",
+        "nonce",
+        "hash",
+        "createdBy",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "AdminUser" },
+      "description": "Authorized election commissioners and officers."
+    },
+    "/polls/{pollId}": {
+      "schema": { "$ref": "Poll" },
+      "description": "Faculty-wise voting polls and live candidate vote tallies."
+    },
+    "/voters/{voterId}": {
+      "schema": { "$ref": "Voter" },
+      "description": "PII-protected student voter directory and hashed authentication credentials."
+    },
+    "/blockchain/{blockId}": {
+      "schema": { "$ref": "Block" },
+      "description": "Append-only immutable SHA-256 election blockchain ledger."
+    }
+  }
+}
