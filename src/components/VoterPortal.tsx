@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   AlertCircle,
@@ -47,8 +47,10 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
   const [otpDeliveryMode, setOtpDeliveryMode] = useState<'smtp' | 'gmail_api' | 'preview' | ''>('');
   const [otpPreviewCode, setOtpPreviewCode] = useState('');
   const [otpInput, setOtpInput] = useState('');
-  const [otpExpiresSec, setOtpExpiresSec] = useState(300);
-  const [otpResendSec, setOtpResendSec] = useState(45);
+  const [otpExpiresSec, setOtpExpiresSec] = useState(120);
+  const [otpResendSec, setOtpResendSec] = useState(30);
+  const otpExpiresAtRef = useRef<number>(0);
+  const otpResendAtRef = useRef<number>(0);
   const [otpBusy, setOtpBusy] = useState(false);
   const [otpError, setOtpError] = useState('');
 
@@ -71,15 +73,27 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
     void loadRaces();
   }, [loadRaces]);
 
-  // Countdown timer on Page 10 (Check your email)
+  // Real-time countdown anchored to wall clock so switching to Gmail never drifts
   useEffect(() => {
-    if (step !== 'otp') return;
-    const timer = window.setInterval(() => {
-      setOtpExpiresSec((s) => (s > 0 ? s - 1 : 0));
-      setOtpResendSec((s) => (s > 0 ? s - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [step]);
+    if (step !== 'otp' || !otpChallengeId) return;
+    const syncTimer = () => {
+      const now = Date.now();
+      const expRem = Math.max(0, Math.ceil((otpExpiresAtRef.current - now) / 1000));
+      const resRem = Math.max(0, Math.ceil((otpResendAtRef.current - now) / 1000));
+      setOtpExpiresSec(expRem);
+      setOtpResendSec(expRem === 0 ? 0 : resRem);
+    };
+    syncTimer();
+    const timer = window.setInterval(syncTimer, 500);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncTimer();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [step, otpChallengeId]);
 
   const sendOtp = useCallback(async () => {
     setOtpBusy(true);
@@ -97,12 +111,22 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
         setOtpError(data.error || 'Could not send OTP.');
         return;
       }
+      const ttlSeconds = Number(data.expiresInSeconds) > 0 ? Number(data.expiresInSeconds) : 120;
+      const now = Date.now();
+      otpExpiresAtRef.current = now + ttlSeconds * 1000;
+      otpResendAtRef.current = now + Math.min(30, ttlSeconds) * 1000;
       setOtpChallengeId(data.challengeId);
       setMaskedEmail(data.maskedEmail || voter.email);
-      setOtpDeliveryMode(data.deliveryMode === 'smtp' ? 'smtp' : 'preview');
+      setOtpDeliveryMode(
+        data.deliveryMode === 'smtp'
+          ? 'smtp'
+          : data.deliveryMode === 'gmail_api'
+          ? 'gmail_api'
+          : 'preview'
+      );
       setOtpPreviewCode(data.previewCode || '');
-      setOtpExpiresSec(data.expiresInSeconds || 300);
-      setOtpResendSec(45);
+      setOtpExpiresSec(ttlSeconds);
+      setOtpResendSec(Math.min(30, ttlSeconds));
       setOtpInput('');
     } catch {
       setOtpError('Network error while sending OTP.');
@@ -325,19 +349,22 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
               </div>
             )}
 
-            {otpDeliveryMode === 'smtp' && otpChallengeId && !otpError && (
-              <div className="rounded-xl bg-[#E9F7EF] border border-[#5BD68F] px-4 py-3 text-sm text-[#166534]">
-                ✓ A 6-digit verification code was sent to{' '}
-                <strong>{maskedEmail || voter.email}</strong>. Check your Inbox (and Spam/Junk
-                folder).
-              </div>
-            )}
+            {(otpDeliveryMode === 'smtp' || otpDeliveryMode === 'gmail_api') &&
+              otpChallengeId &&
+              !otpError && (
+                <div className="rounded-xl bg-[#E9F7EF] border border-[#5BD68F] px-4 py-3 text-sm text-[#166534]">
+                  ✓ A 6-digit verification code was sent to{' '}
+                  <strong>{maskedEmail || voter.email}</strong>. It expires in{' '}
+                  <strong>2 minutes</strong> — check your Inbox (and Spam/Junk folder).
+                </div>
+              )}
 
             {otpPreviewCode && !otpError && (
               <div className="rounded-xl bg-[#F6EBC5] border border-[#E7D39C] px-4 py-3 text-sm text-[#4A3410] space-y-1">
                 <p className="text-xs leading-relaxed">
-                  Email sending is currently in preview mode while the college email sender is being
-                  set up. Temporary code:{' '}
+                  Email sending is currently in preview mode until Gmail SMTP settings are added in{' '}
+                  <strong>.env</strong> (or <strong>Settings → Secrets</strong>). Temporary 2-minute
+                  code:{' '}
                   <strong className="font-mono tracking-widest select-all text-sm">
                     {otpPreviewCode}
                   </strong>
@@ -362,9 +389,23 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
                 />
               </div>
 
-              {otpChallengeId && (
-                <p className="text-sm text-[#4D3B32] tabular-nums">
-                  Expires in {formatTimer(otpExpiresSec)}. Resend available in {formatTimer(otpResendSec)}.
+              {otpChallengeId && otpExpiresSec > 0 && (
+                <p
+                  className={`text-sm tabular-nums ${
+                    otpExpiresSec <= 30 ? 'text-[#9A422D] font-medium' : 'text-[#4D3B32]'
+                  }`}
+                >
+                  Expires in <strong>{formatTimer(otpExpiresSec)}</strong>.{' '}
+                  {otpResendSec > 0
+                    ? `Resend available in ${formatTimer(otpResendSec)}.`
+                    : 'You can resend a new code now.'}
+                </p>
+              )}
+
+              {otpChallengeId && otpExpiresSec === 0 && (
+                <p className="text-sm text-[#7F1D1D] flex items-start gap-2 font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>This 2-minute OTP has expired. Click Resend OTP to get a fresh code.</span>
                 </p>
               )}
 
@@ -377,14 +418,14 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
 
               <button
                 type="submit"
-                disabled={otpBusy || !otpChallengeId || otpInput.length !== 6}
+                disabled={otpBusy || !otpChallengeId || otpExpiresSec === 0 || otpInput.length !== 6}
                 className="blc-btn-primary w-full py-3 text-sm"
               >
                 {otpBusy && otpChallengeId ? 'Verifying…' : 'Verify OTP and proceed to voting'}
               </button>
               <button
                 type="button"
-                disabled={otpBusy || (Boolean(otpChallengeId) && otpResendSec > 0)}
+                disabled={otpBusy || (Boolean(otpChallengeId) && otpExpiresSec > 0 && otpResendSec > 0)}
                 onClick={() => void sendOtp()}
                 className="blc-btn-outline w-full py-3 text-sm"
               >

@@ -528,8 +528,11 @@ function cosineSimilarity(a: number[], b: number[]): number {
 }
 
 // ---------------------------------------------------------------------------
-// OTP Store (HMAC-hashed, single-use, 5-min expiry)
+// OTP Store (HMAC-hashed, single-use, 2-min real-time expiry)
 // ---------------------------------------------------------------------------
+const OTP_TTL_SECONDS = 120;
+const OTP_TTL_MS = OTP_TTL_SECONDS * 1000;
+
 interface OtpChallenge {
   otpHash: string;
   voterId: string;
@@ -686,8 +689,16 @@ function sanitizeHeaderValue(value: string): string {
 function buildOtpEmailContent(fullName: string, otp: string) {
   const safeName = escapeHtml(fullName || 'Student');
   const safeOtp = escapeHtml(otp);
-  const subject = 'Your Balmiki Lincoln College Voting OTP Code';
-  const text = `Dear ${fullName || 'Student'},\n\nYour 6-digit verification code to cast your vote is: ${otp}\n\nThis code expires in 5 minutes and can only be used once. Do not share this code with anyone.\n\nBalmiki Lincoln College, Birtamode, Jhapa, Nepal`;
+  const ttlMinutes = Math.round(OTP_TTL_SECONDS / 60);
+  const refTag = crypto.randomBytes(2).toString('hex').toUpperCase();
+  const sentTimeUtc = new Date().toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    timeZone: 'Asia/Kathmandu',
+  });
+  const subject = `Your Balmiki Lincoln College Voting OTP Code (Ref ${refTag})`;
+  const text = `Dear ${fullName || 'Student'},\n\nYour 6-digit verification code to cast your vote is: ${otp}\n\nThis code expires in ${ttlMinutes} minutes and can only be used once. Do not share this code with anyone.\n\nSent at ${sentTimeUtc} NPT · Ref ${refTag}\nBalmiki Lincoln College, Birtamode, Jhapa, Nepal`;
   const html = `
       <div style="font-family:Arial,Helvetica,sans-serif;background:#FAF7F2;padding:24px;color:#2B1810;">
         <div style="max-width:460px;margin:0 auto;background:#FFFFFF;border:1px solid #EFE7DF;border-radius:14px;overflow:hidden;">
@@ -703,8 +714,11 @@ function buildOtpEmailContent(fullName: string, otp: string) {
             <div style="background:#F6EBC5;border:1px solid #E7D39C;border-radius:10px;padding:14px;text-align:center;margin:16px 0;">
               <span style="font-family:'Courier New',monospace;font-size:28px;font-weight:700;letter-spacing:8px;color:#2B1810;">${safeOtp}</span>
             </div>
+            <p style="margin:0 0 8px;font-size:12px;line-height:1.5;color:#9A422D;font-weight:600;">
+              This code expires in <strong>${ttlMinutes} minutes</strong> and can only be used once.
+            </p>
             <p style="margin:0;font-size:12px;line-height:1.5;color:#5C463B;">
-              This code expires in <strong>5 minutes</strong> and can be used once. Never share it with anyone.
+              Never share this code with anyone. Sent at ${escapeHtml(sentTimeUtc)} NPT · Ref ${escapeHtml(refTag)}
             </p>
           </div>
           <div style="background:#FAF7F2;border-top:1px solid #EFE7DF;padding:12px 22px;font-size:11px;color:#7A6357;">
@@ -2171,13 +2185,21 @@ async function startServer() {
       return res.status(429).json({ error: 'Please wait a few seconds before requesting another OTP.' });
     }
 
+    // Invalidate any older unused OTP challenges for this voter so only the newest code works
+    for (const [oldId, oldChallenge] of otpChallenges.entries()) {
+      if (oldChallenge.voterId === voter.id || oldChallenge.expiresAt < now) {
+        otpChallenges.delete(oldId);
+      }
+    }
+
     const otp = String(crypto.randomInt(100000, 1000000));
     const challengeId = crypto.randomBytes(12).toString('hex');
+    const expiresAt = now + OTP_TTL_MS;
     otpChallenges.set(challengeId, {
       otpHash: hashOtp(otp, challengeId),
       voterId: voter.id,
       email: voter.email,
-      expiresAt: now + 5 * 60 * 1000,
+      expiresAt,
       attempts: 0,
       used: false,
     });
@@ -2194,9 +2216,12 @@ async function startServer() {
           challengeId,
           maskedEmail,
           deliveryMode: 'smtp',
-          expiresInSeconds: 300,
+          expiresInSeconds: OTP_TTL_SECONDS,
+          expiresAt,
         });
       } catch (err) {
+        otpChallenges.delete(challengeId);
+        otpLastSent.delete(lastKey);
         const message = err instanceof Error ? err.message : String(err);
         console.error('SMTP dispatch failed:', message);
         return res.status(502).json({
@@ -2210,6 +2235,8 @@ async function startServer() {
       try {
         const sent = await sendOtpViaGmailApi(gmailAccessToken, voter.email, voter.fullName, otp);
         if (!sent.ok) {
+          otpChallenges.delete(challengeId);
+          otpLastSent.delete(lastKey);
           return res.status(sent.status).json({
             error: sent.error,
             gmailAuthExpired: Boolean(sent.expired),
@@ -2219,9 +2246,12 @@ async function startServer() {
           challengeId,
           maskedEmail,
           deliveryMode: 'gmail_api',
-          expiresInSeconds: 300,
+          expiresInSeconds: OTP_TTL_SECONDS,
+          expiresAt,
         });
       } catch {
+        otpChallenges.delete(challengeId);
+        otpLastSent.delete(lastKey);
         return res.status(502).json({
           error: 'Could not reach Gmail API right now. Please try again.',
         });
@@ -2233,7 +2263,8 @@ async function startServer() {
       maskedEmail,
       deliveryMode: 'preview',
       previewCode: otp,
-      expiresInSeconds: 300,
+      expiresInSeconds: OTP_TTL_SECONDS,
+      expiresAt,
     });
   });
 
@@ -2254,7 +2285,7 @@ async function startServer() {
     if (ch.used) return res.status(400).json({ error: 'This OTP was already used.' });
     if (ch.expiresAt < Date.now()) {
       otpChallenges.delete(challengeId);
-      return res.status(400).json({ error: 'OTP expired. Click Resend OTP.' });
+      return res.status(400).json({ error: 'OTP expired after 2 minutes. Click Resend OTP for a new code.' });
     }
 
     ch.attempts += 1;
