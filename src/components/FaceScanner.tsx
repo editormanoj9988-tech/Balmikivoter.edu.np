@@ -16,12 +16,14 @@ import {
   analyzeVideoFrame,
   averageDescriptors,
   createPoseBaseline,
+  ensureFaceModelsLoaded,
   evaluateTargetPose,
   POSE_META,
   POSE_SEQUENCE,
   type FaceAnalysisResult,
   type FacePose,
   type PoseBaseline,
+  type PoseMetric,
 } from '../lib/faceBiometrics';
 
 interface FaceScannerProps {
@@ -37,8 +39,8 @@ interface FaceScannerProps {
 
 const TOTAL_TICKS = 60;
 const HOLD_TICKS_REQUIRED: Record<FacePose, number> = {
-  center: 3, // ~540ms calm hold to calibrate baseline
-  left: 2,   // ~360ms clear turn hold
+  center: 3, // ~660ms calm hold to calibrate baseline
+  left: 2,   // ~440ms clear turn hold
   right: 2,
   up: 2,
   down: 2,
@@ -62,14 +64,17 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
   const activePoseRef = useRef<FacePose>('center');
   const completedPosesRef = useRef<Set<FacePose>>(new Set());
   const angleDescriptorsRef = useRef<Partial<Record<FacePose, number[]>>>({});
+  const poseMetricsRef = useRef<Partial<Record<FacePose, PoseMetric>>>({});
   const centerFramesRef = useRef<number[][]>([]);
-  const centerEdgesRef = useRef<number[][]>([]);
+  const centerMetricsRef = useRef<PoseMetric[]>([]);
   const holdTicksRef = useRef<number>(0);
-  const maxMotionRef = useRef<number>(0);
   const pausedRef = useRef<boolean>(false);
+  const inFlightRef = useRef<boolean>(false);
+  const scanSessionRef = useRef<number>(0);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraDenied, setCameraDenied] = useState(false);
+  const [modelLoading, setModelLoading] = useState(false);
   const mode: 'verify' | 'enroll' = faceEnrolled ? 'verify' : 'enroll';
   const [activePose, setActivePose] = useState<FacePose>('center');
   const [completedPoses, setCompletedPoses] = useState<FacePose[]>([]);
@@ -81,28 +86,34 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
   const [successMsg, setSuccessMsg] = useState('');
 
   const stopCamera = useCallback(() => {
+    scanSessionRef.current += 1;
+    inFlightRef.current = false;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
     if (videoRef.current) videoRef.current.srcObject = null;
     setCameraActive(false);
+    setModelLoading(false);
   }, []);
 
   const resetScanProgress = useCallback(() => {
+    scanSessionRef.current += 1;
     baselineRef.current = null;
     activePoseRef.current = 'center';
     completedPosesRef.current = new Set();
     angleDescriptorsRef.current = {};
+    poseMetricsRef.current = {};
     centerFramesRef.current = [];
-    centerEdgesRef.current = [];
+    centerMetricsRef.current = [];
     holdTicksRef.current = 0;
-    maxMotionRef.current = 0;
     pausedRef.current = false;
+    inFlightRef.current = false;
 
     setActivePose('center');
     setCompletedPoses([]);
     setPoseProgress(0);
+    setFaceDetected(false);
     setLiveHint(POSE_META.center.instruction);
     setErrorMsg('');
     setSuccessMsg('');
@@ -115,10 +126,10 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
       targetMode: 'verify' | 'enroll',
       payload: {
         descriptor: number[];
-        edgeDescriptor?: number[] | null;
         angleDescriptors?: Partial<Record<FacePose, number[]>>;
+        poseMetrics?: Partial<Record<FacePose, PoseMetric>>;
         posesCompleted?: FacePose[];
-        motionScore?: number;
+        modelVersion: 'facenet128_v3';
         method: 'liveness_5pose' | 'photo_fallback';
       }
     ) => {
@@ -169,99 +180,138 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
     [onSuccess, stopCamera, voterToken]
   );
 
-  // Live 5-angle Face ID polling loop (~180ms ticks)
+  // Live 5-angle Face ID polling loop (async, non-overlapping ~220ms ticks for mobile CPUs)
   useEffect(() => {
     if (!cameraActive) return;
 
+    let cancelled = false;
     const id = window.setInterval(() => {
       const video = videoRef.current;
-      if (!video || pausedRef.current) return;
+      if (!video || pausedRef.current || inFlightRef.current) return;
 
-      const result: FaceAnalysisResult = analyzeVideoFrame(video);
-      setFaceDetected(result.detected);
+      const sessionAtStart = scanSessionRef.current;
+      inFlightRef.current = true;
 
-      const currentTarget = activePoseRef.current;
-      const evalRes = evaluateTargetPose(result, baselineRef.current, currentTarget);
-      if (evalRes.motionDelta > maxMotionRef.current) {
-        maxMotionRef.current = evalRes.motionDelta;
-      }
+      void (async () => {
+        try {
+          const result: FaceAnalysisResult = await analyzeVideoFrame(video);
+          if (cancelled || pausedRef.current || sessionAtStart !== scanSessionRef.current) {
+            return;
+          }
 
-      if (evalRes.matched && result.descriptor) {
-        holdTicksRef.current += 1;
+          setFaceDetected(result.detected);
 
-        if (currentTarget === 'center') {
-          centerFramesRef.current.push(result.descriptor);
-          if (result.edgeDescriptor) centerEdgesRef.current.push(result.edgeDescriptor);
-        }
+          const currentTarget = activePoseRef.current;
+          const evalRes = evaluateTargetPose(result, baselineRef.current, currentTarget);
 
-        const needed = HOLD_TICKS_REQUIRED[currentTarget];
-        setPoseProgress(Math.min(1, holdTicksRef.current / needed));
-        setLiveHint(evalRes.hint);
+          if (evalRes.matched && result.descriptor) {
+            holdTicksRef.current += 1;
 
-        if (holdTicksRef.current >= needed) {
-          if (currentTarget === 'center') {
-            const base = createPoseBaseline(result);
-            const avgCenter = averageDescriptors(centerFramesRef.current);
-            if (base && avgCenter.length === 64) {
-              base.centerDescriptor = avgCenter;
+            if (currentTarget === 'center') {
+              centerFramesRef.current.push(result.descriptor);
+              centerMetricsRef.current.push({ yaw: result.yaw, pitch: result.pitch });
             }
-            baselineRef.current = base;
-            angleDescriptorsRef.current.center =
-              avgCenter.length === 64 ? avgCenter : result.descriptor;
+
+            const needed = HOLD_TICKS_REQUIRED[currentTarget];
+            setPoseProgress(Math.min(1, holdTicksRef.current / needed));
+            setLiveHint(evalRes.hint);
+
+            if (holdTicksRef.current >= needed) {
+              if (currentTarget === 'center') {
+                const base = createPoseBaseline(result);
+                const avgCenter = averageDescriptors(centerFramesRef.current);
+                const metrics = centerMetricsRef.current;
+                const avgYaw =
+                  metrics.length > 0
+                    ? metrics.reduce((s, m) => s + m.yaw, 0) / metrics.length
+                    : result.yaw;
+                const avgPitch =
+                  metrics.length > 0
+                    ? metrics.reduce((s, m) => s + m.pitch, 0) / metrics.length
+                    : result.pitch;
+                const stableYaw = Number(avgYaw.toFixed(4));
+                const stablePitch = Number(avgPitch.toFixed(4));
+                const centerDesc = avgCenter.length === 128 ? avgCenter : result.descriptor;
+                if (base) {
+                  base.centerDescriptor = centerDesc;
+                  base.yaw = stableYaw;
+                  base.pitch = stablePitch;
+                }
+                baselineRef.current = base;
+                angleDescriptorsRef.current.center = centerDesc;
+                poseMetricsRef.current.center = { yaw: stableYaw, pitch: stablePitch };
+              } else {
+                angleDescriptorsRef.current[currentTarget] = result.descriptor;
+                poseMetricsRef.current[currentTarget] = {
+                  yaw: result.yaw,
+                  pitch: result.pitch,
+                };
+              }
+
+              completedPosesRef.current.add(currentTarget);
+              const doneList = POSE_SEQUENCE.filter((p) => completedPosesRef.current.has(p));
+              setCompletedPoses(doneList);
+              holdTicksRef.current = 0;
+
+              const nextIdx = POSE_SEQUENCE.indexOf(currentTarget) + 1;
+              if (nextIdx < POSE_SEQUENCE.length) {
+                const nextPose = POSE_SEQUENCE[nextIdx];
+                activePoseRef.current = nextPose;
+                setActivePose(nextPose);
+                setPoseProgress(0);
+                setLiveHint(POSE_META[nextPose].instruction);
+              } else {
+                // Pause loop before submitting so we never double-submit or loop on error
+                pausedRef.current = true;
+                setPoseProgress(1);
+                setLiveHint('All 5 angles captured. Verifying identity…');
+
+                const centerDesc =
+                  angleDescriptorsRef.current.center &&
+                  angleDescriptorsRef.current.center.length === 128
+                    ? angleDescriptorsRef.current.center
+                    : result.descriptor;
+
+                void submitPayload(mode, {
+                  descriptor: centerDesc,
+                  angleDescriptors: { ...angleDescriptorsRef.current },
+                  poseMetrics: { ...poseMetricsRef.current },
+                  posesCompleted: doneList,
+                  modelVersion: 'facenet128_v3',
+                  method: 'liveness_5pose',
+                });
+              }
+            }
           } else {
-            angleDescriptorsRef.current[currentTarget] = result.descriptor;
+            // Gentle decay so a single jitter frame doesn't reset progress
+            holdTicksRef.current = Math.max(0, holdTicksRef.current - 0.5);
+            setPoseProgress(
+              currentTarget === 'center'
+                ? Math.min(0.45, evalRes.progress * 0.45)
+                : Math.min(0.95, evalRes.progress * 0.92)
+            );
+            setLiveHint(evalRes.hint || POSE_META[currentTarget].instruction);
           }
-
-          completedPosesRef.current.add(currentTarget);
-          const doneList = POSE_SEQUENCE.filter((p) => completedPosesRef.current.has(p));
-          setCompletedPoses(doneList);
-          holdTicksRef.current = 0;
-
-          const nextIdx = POSE_SEQUENCE.indexOf(currentTarget) + 1;
-          if (nextIdx < POSE_SEQUENCE.length) {
-            const nextPose = POSE_SEQUENCE[nextIdx];
-            activePoseRef.current = nextPose;
-            setActivePose(nextPose);
-            setPoseProgress(0);
-            setLiveHint(POSE_META[nextPose].instruction);
-          } else {
-            // Pause loop before submitting so we never double-submit or loop on error
+        } catch {
+          if (!cancelled && sessionAtStart === scanSessionRef.current) {
             pausedRef.current = true;
-            setPoseProgress(1);
-            setLiveHint('All 5 angles captured. Verifying identity…');
-
-            const centerDesc =
-              angleDescriptorsRef.current.center && angleDescriptorsRef.current.center.length === 64
-                ? angleDescriptorsRef.current.center
-                : result.descriptor;
-            const avgEdge =
-              centerEdgesRef.current.length > 0
-                ? averageDescriptors(centerEdgesRef.current)
-                : result.edgeDescriptor;
-
-            void submitPayload(mode, {
-              descriptor: centerDesc,
-              edgeDescriptor: avgEdge,
-              angleDescriptors: { ...angleDescriptorsRef.current },
-              posesCompleted: doneList,
-              motionScore: Number(maxMotionRef.current.toFixed(4)),
-              method: 'liveness_5pose',
-            });
+            setErrorMsg(
+              'Face ID model failed to analyze the camera frame. Please reload the page and try again.'
+            );
+            setLiveHint('Scan paused — tap "Try scan again" below.');
+          }
+        } finally {
+          if (sessionAtStart === scanSessionRef.current) {
+            inFlightRef.current = false;
           }
         }
-      } else {
-        // Gentle decay so a single jitter frame doesn't reset progress
-        holdTicksRef.current = Math.max(0, holdTicksRef.current - 0.5);
-        setPoseProgress(
-          currentTarget === 'center'
-            ? Math.min(0.45, evalRes.progress * 0.45)
-            : Math.min(0.95, evalRes.progress * 0.92)
-        );
-        setLiveHint(evalRes.hint || POSE_META[currentTarget].instruction);
-      }
-    }, 180);
+      })();
+    }, 220);
 
-    return () => window.clearInterval(id);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [cameraActive, mode, submitPayload]);
 
   const startCamera = async () => {
@@ -274,20 +324,36 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
+      setModelLoading(true);
+      setLiveHint('Loading Face ID model…');
+      const [stream] = await Promise.all([
+        navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        }),
+        ensureFaceModelsLoaded(),
+      ]);
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
       }
       setCameraDenied(false);
+      setModelLoading(false);
+      setLiveHint(POSE_META.center.instruction);
       setCameraActive(true);
-    } catch {
-      setCameraDenied(true);
-      setErrorMsg('Camera access was blocked. Allow camera permission in your browser settings.');
+    } catch (err) {
+      setModelLoading(false);
+      const isModelErr =
+        err instanceof Error &&
+        /model|fetch|load|network|tensor/i.test(err.message) &&
+        !/permission|denied|notallowed/i.test(err.message);
+      if (isModelErr) {
+        setErrorMsg('Could not load the local Face ID model files. Please check your connection and retry.');
+      } else {
+        setCameraDenied(true);
+        setErrorMsg('Camera access was blocked. Allow camera permission in your browser settings.');
+      }
     }
   };
 
@@ -295,22 +361,39 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorMsg('');
+    setBusy(true);
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
-      img.onload = async () => {
-        const res = analyzeImageElement(img);
-        if (!res.detected || !res.descriptor) {
-          setErrorMsg(res.message);
-          return;
-        }
-        await submitPayload(mode, {
-          descriptor: res.descriptor,
-          edgeDescriptor: res.edgeDescriptor,
-          method: 'photo_fallback',
-        });
+      img.onload = () => {
+        void (async () => {
+          try {
+            const res = await analyzeImageElement(img);
+            if (!res.detected || !res.descriptor) {
+              setErrorMsg(res.message);
+              setBusy(false);
+              return;
+            }
+            await submitPayload(mode, {
+              descriptor: res.descriptor,
+              modelVersion: 'facenet128_v3',
+              method: 'photo_fallback',
+            });
+          } catch {
+            setErrorMsg('Could not analyze the uploaded photo. Please try a clear front-facing photo.');
+            setBusy(false);
+          }
+        })();
+      };
+      img.onerror = () => {
+        setErrorMsg('Unable to read that image file.');
+        setBusy(false);
       };
       img.src = String(reader.result);
+    };
+    reader.onerror = () => {
+      setErrorMsg('Unable to read that image file.');
+      setBusy(false);
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -504,10 +587,14 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
           )}
         </div>
 
-        {cameraActive && (
+        {(cameraActive || modelLoading) && (
           <div className="pointer-events-none absolute z-20 bottom-3 inset-x-4 flex justify-center">
             <span className="bg-[#2B1810]/90 text-[#FAF7F2] text-xs font-medium px-3.5 py-1.5 rounded-full text-center">
-              {busy ? 'Checking your identity…' : liveHint}
+              {modelLoading
+                ? 'Loading Face ID model…'
+                : busy
+                ? 'Checking your identity…'
+                : liveHint}
             </span>
           </div>
         )}
@@ -560,11 +647,17 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
         {!cameraActive ? (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || modelLoading}
             onClick={() => void startCamera()}
             className="blc-btn-primary w-full py-3 text-sm"
           >
-            {busy ? 'Checking…' : faceEnrolled ? 'Start face scan' : 'Start camera & register face'}
+            {modelLoading
+              ? 'Loading Face ID model…'
+              : busy
+              ? 'Checking…'
+              : faceEnrolled
+              ? 'Start face scan'
+              : 'Start camera & register face'}
           </button>
         ) : (
           <button

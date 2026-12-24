@@ -92,7 +92,9 @@ interface StoredVoter {
   faceTemplate: number[];
   faceEdgeTemplate?: number[];
   faceAngleTemplates?: Partial<Record<'center' | 'left' | 'right' | 'up' | 'down', number[]>>;
-  faceVersion?: 1 | 2;
+  faceTemplate128?: number[];
+  faceAngleTemplates128?: Partial<Record<'center' | 'left' | 'right' | 'up' | 'down', number[]>>;
+  faceVersion?: 1 | 2 | 3;
   votedRaceKeys: string[];
   createdAt: string;
 }
@@ -1218,6 +1220,8 @@ async function startServer() {
       voter.faceTemplate = [];
       voter.faceEdgeTemplate = undefined;
       voter.faceAngleTemplates = undefined;
+      voter.faceTemplate128 = undefined;
+      voter.faceAngleTemplates128 = undefined;
       voter.faceVersion = undefined;
       if (voter.status === 'verified') voter.status = 'pending';
       addActivity(`Cleared face profile for ${voter.studentId}`);
@@ -1518,12 +1522,31 @@ async function startServer() {
   const REQUIRED_FACE_POSES = ['center', 'left', 'right', 'up', 'down'] as const;
   type ServerFacePose = (typeof REQUIRED_FACE_POSES)[number];
 
-  const isValidDescriptor64 = (vec: unknown): vec is number[] =>
-    Array.isArray(vec) &&
-    vec.length === 64 &&
-    vec.every((n) => typeof n === 'number' && Number.isFinite(n));
+  const euclideanDistance = (a: number[], b: number[]): number => {
+    if (a.length !== b.length || a.length === 0) return Number.POSITIVE_INFINITY;
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) {
+      const diff = a[i] - b[i];
+      sum += diff * diff;
+    }
+    return Math.sqrt(sum);
+  };
 
-  const validateAndNormalizeAngles = (
+  const isValidDescriptor128 = (vec: unknown): vec is number[] => {
+    if (!Array.isArray(vec) || vec.length !== 128) return false;
+    let magSq = 0;
+    for (let i = 0; i < vec.length; i++) {
+      const n = vec[i];
+      if (typeof n !== 'number' || !Number.isFinite(n)) return false;
+      magSq += n * n;
+    }
+    return Math.sqrt(magSq) > 0.2;
+  };
+
+  const normalizeDescriptor128 = (vec: number[]): number[] =>
+    vec.map((n) => Number(n.toFixed(6)));
+
+  const validateAngles128 = (
     raw: unknown
   ): Partial<Record<ServerFacePose, number[]>> | null => {
     if (!raw || typeof raw !== 'object') return null;
@@ -1531,15 +1554,17 @@ async function startServer() {
     const out: Partial<Record<ServerFacePose, number[]>> = {};
     for (const pose of REQUIRED_FACE_POSES) {
       const vec = obj[pose];
-      if (!isValidDescriptor64(vec)) return null;
-      out[pose] = vec.map((n) => Number(n.toFixed(5)));
+      if (!isValidDescriptor128(vec)) return null;
+      out[pose] = normalizeDescriptor128(vec);
     }
     return out;
   };
 
-  const verifyFivePoseLiveness = (
+  const verifyFivePoseLivenessV3 = (
     body: Record<string, unknown>
-  ): { ok: true; angleDescriptors: Partial<Record<ServerFacePose, number[]>> } | { ok: false; error: string } => {
+  ):
+    | { ok: true; angleDescriptors: Partial<Record<ServerFacePose, number[]>> }
+    | { ok: false; error: string } => {
     const poses = body?.posesCompleted;
     if (
       !Array.isArray(poses) ||
@@ -1547,76 +1572,105 @@ async function startServer() {
     ) {
       return {
         ok: false,
-        error: 'Complete all 5 head poses (center, left, right, up, and down) to pass liveness verification.',
+        error:
+          'Complete all 5 head poses (center, left, right, up, and down) to pass liveness verification.',
       };
     }
 
-    const angles = validateAndNormalizeAngles(body?.angleDescriptors);
+    const angles = validateAngles128(body?.angleDescriptors);
     if (!angles || !angles.center) {
-      return { ok: false, error: 'Missing angle descriptors from the 5-pose scan.' };
-    }
-
-    const motionScore = Number(body?.motionScore);
-    if (!Number.isFinite(motionScore) || motionScore < 0.01) {
       return {
         ok: false,
-        error: 'Insufficient head movement detected. Slowly turn left, right, up, and down.',
+        error: 'Missing valid 128-point Face ID descriptors from the 5-pose scan.',
       };
     }
 
-    // Reject static-photo / replayed identical frames
-    let maxPoseDelta = 0;
+    const rawMetrics = body?.poseMetrics;
+    if (!rawMetrics || typeof rawMetrics !== 'object') {
+      return {
+        ok: false,
+        error: 'Missing head-pose landmark metrics. Please complete the live 5-angle scan.',
+      };
+    }
+    const metricsObj = rawMetrics as Record<string, unknown>;
+    const metrics: Record<ServerFacePose, { yaw: number; pitch: number }> = {} as Record<
+      ServerFacePose,
+      { yaw: number; pitch: number }
+    >;
+    for (const pose of REQUIRED_FACE_POSES) {
+      const m = metricsObj[pose] as Record<string, unknown> | undefined;
+      const yaw = Number(m?.yaw);
+      const pitch = Number(m?.pitch);
+      if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) {
+        return {
+          ok: false,
+          error: 'Invalid head-pose landmark metrics. Please scan again in good light.',
+        };
+      }
+      metrics[pose] = { yaw, pitch };
+    }
+
+    // Verify genuine physical head turns relative to the calibrated center pose
+    if (
+      !(metrics.left.yaw < metrics.center.yaw - 0.1) ||
+      !(metrics.right.yaw > metrics.center.yaw + 0.1) ||
+      !(metrics.up.pitch < metrics.center.pitch - 0.045) ||
+      !(metrics.down.pitch > metrics.center.pitch + 0.045)
+    ) {
+      return {
+        ok: false,
+        error:
+          'Head turns were not distinct enough. Slowly turn left, right, up, and down inside the oval.',
+      };
+    }
+
+    // Enforce same-person continuity across all 5 angles (prevents mid-scan person swap)
     for (const pose of ['left', 'right', 'up', 'down'] as const) {
       const side = angles[pose];
-      if (side) {
-        const delta = 1 - cosineSimilarity(angles.center, side);
-        if (delta > maxPoseDelta) maxPoseDelta = delta;
+      if (!side || euclideanDistance(angles.center, side) > 0.68) {
+        return {
+          ok: false,
+          error:
+            'Keep the same face inside the frame during all 5 angles without swapping people.',
+        };
       }
-    }
-    if (maxPoseDelta < 0.012) {
-      return {
-        ok: false,
-        error: 'Head turns looked too static. Please physically turn your head in good lighting.',
-      };
     }
 
     return { ok: true, angleDescriptors: angles };
   };
 
-  const computeFaceMatchScore = (
+  const faceDistanceToPct = (dist: number): number =>
+    Number(Math.max(0, Math.min(99.9, (1 - Math.pow(Math.max(0, dist), 1.35)) * 100)).toFixed(1));
+
+  const computeFaceNetDistance = (
     stored: StoredVoter,
     liveCenter: number[],
-    liveEdge: number[] | null,
     liveAngles?: Partial<Record<ServerFacePose, number[]>>
-  ): { finalSim: number; centerSim: number; isV2: boolean } => {
-    const centerSim = cosineSimilarity(stored.faceTemplate, liveCenter);
-    if (
-      stored.faceVersion === 2 &&
-      stored.faceEdgeTemplate?.length === 64 &&
-      stored.faceAngleTemplates &&
-      liveEdge &&
-      liveAngles
-    ) {
-      const edgeSim = cosineSimilarity(stored.faceEdgeTemplate, liveEdge);
-      const angleScores: number[] = [];
+  ): { effectiveDist: number; centerDist: number } => {
+    const template = stored.faceTemplate128;
+    if (!template || template.length !== 128) {
+      return { effectiveDist: Number.POSITIVE_INFINITY, centerDist: Number.POSITIVE_INFINITY };
+    }
+    const centerDist = euclideanDistance(template, liveCenter);
+    const storedAngles = stored.faceAngleTemplates128;
+    if (storedAngles && liveAngles) {
+      const dists: number[] = [];
       for (const pose of ['left', 'right', 'up', 'down'] as const) {
-        const s = stored.faceAngleTemplates[pose];
+        const s = storedAngles[pose];
         const l = liveAngles[pose];
-        if (s && s.length === 64 && l && l.length === 64) {
-          angleScores.push(cosineSimilarity(s, l));
+        if (s && s.length === 128 && l && l.length === 128) {
+          dists.push(euclideanDistance(s, l));
         }
       }
-      const multiAngleSim =
-        angleScores.length > 0
-          ? angleScores.reduce((acc, v) => acc + v, 0) / angleScores.length
-          : centerSim;
-      return {
-        finalSim: centerSim * 0.45 + edgeSim * 0.3 + multiAngleSim * 0.25,
-        centerSim,
-        isV2: true,
-      };
+      if (dists.length > 0) {
+        const multiAngleAvgDist = dists.reduce((acc, v) => acc + v, 0) / dists.length;
+        return {
+          effectiveDist: Math.min(centerDist, centerDist * 0.6 + multiAngleAvgDist * 0.4),
+          centerDist,
+        };
+      }
     }
-    return { finalSim: centerSim, centerSim, isV2: false };
+    return { effectiveDist: centerDist, centerDist };
   };
 
   app.post('/api/voter/face/enroll', (req: Request, res: Response) => {
@@ -1624,47 +1678,54 @@ async function startServer() {
     if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
 
     // Strict Face ID lock: once enrolled, a voter cannot swap their face without Admin reset
-    if (voter.faceEnrolled && voter.faceTemplate.length === 64) {
+    if (
+      voter.faceEnrolled &&
+      (voter.faceTemplate128?.length === 128 || voter.faceTemplate.length === 64)
+    ) {
       return res.status(403).json({
         error:
           'Your Face ID is already locked to this account. Ask an election administrator to reset it if you need to re-enroll.',
       });
     }
 
-    const descriptor = req.body?.descriptor;
-    if (!isValidDescriptor64(descriptor)) {
-      return res.status(400).json({ error: 'Invalid facial descriptor.' });
+    if (req.body?.modelVersion !== 'facenet128_v3') {
+      return res.status(400).json({
+        error: 'Please refresh the page to use the upgraded 5-angle Face ID scanner.',
+      });
     }
-    const mag = Math.sqrt(descriptor.reduce((acc, v) => acc + v * v, 0));
-    if (mag < 0.2) {
-      return res.status(400).json({ error: 'Face signal too weak. Ensure good front lighting.' });
+
+    const descriptor = req.body?.descriptor;
+    if (!isValidDescriptor128(descriptor)) {
+      return res.status(400).json({
+        error: 'Invalid 128-point Face ID descriptor. Ensure good front lighting and try again.',
+      });
     }
 
     const method = req.body?.method === 'photo_fallback' ? 'photo_fallback' : 'liveness_5pose';
     let verifiedAngles: Partial<Record<ServerFacePose, number[]>> | undefined;
 
     if (method === 'liveness_5pose') {
-      const liveCheck = verifyFivePoseLiveness(req.body || {});
+      const liveCheck = verifyFivePoseLivenessV3(req.body || {});
       if (!liveCheck.ok) {
         return res.status(400).json({ error: liveCheck.error });
       }
       verifiedAngles = liveCheck.angleDescriptors;
     }
 
-    const edgeDescriptor = isValidDescriptor64(req.body?.edgeDescriptor)
-      ? req.body.edgeDescriptor.map((n: number) => Number(n.toFixed(5)))
-      : undefined;
+    const normalizedCenter = normalizeDescriptor128(descriptor);
 
-    // Cross-profile duplicate face blocking: one person cannot register on multiple voter IDs
+    // Cross-profile duplicate face blocking across all V3 enrolled voters
     for (const other of state.voters) {
-      if (other.id === voter.id || !other.faceEnrolled || other.faceTemplate.length !== 64) {
+      if (
+        other.id === voter.id ||
+        !other.faceEnrolled ||
+        other.faceVersion !== 3 ||
+        other.faceTemplate128?.length !== 128
+      ) {
         continue;
       }
-      const check = computeFaceMatchScore(other, descriptor, edgeDescriptor || null, verifiedAngles);
-      const isDuplicate = check.isV2
-        ? check.finalSim >= 0.88 && check.centerSim >= 0.88
-        : check.centerSim >= 0.90;
-      if (isDuplicate) {
+      const otherDist = computeFaceNetDistance(other, normalizedCenter, verifiedAngles);
+      if (otherDist.centerDist < 0.50) {
         addActivity(`Blocked duplicate Face ID registration attempt on ${voter.studentId}`);
         saveState();
         return res.status(409).json({
@@ -1674,26 +1735,27 @@ async function startServer() {
       }
     }
 
-    voter.faceTemplate = descriptor.map((n) => Number(n.toFixed(5)));
-    voter.faceEdgeTemplate = edgeDescriptor;
-    voter.faceAngleTemplates = verifiedAngles;
-    voter.faceVersion = verifiedAngles && edgeDescriptor ? 2 : 1;
+    voter.faceTemplate = [];
+    voter.faceEdgeTemplate = undefined;
+    voter.faceAngleTemplates = undefined;
+    voter.faceTemplate128 = normalizedCenter;
+    voter.faceAngleTemplates128 = verifiedAngles;
+    voter.faceVersion = 3;
     voter.faceDescriptorHash = sha256Hex(
-      `${voter.id}:${voter.faceVersion}:${JSON.stringify(voter.faceTemplate)}:${JSON.stringify(
-        voter.faceEdgeTemplate || []
-      )}:${JSON.stringify(voter.faceAngleTemplates || {})}`
+      `${voter.id}:facenet128_v3:${JSON.stringify(voter.faceTemplate128)}:${JSON.stringify(
+        voter.faceAngleTemplates128 || {}
+      )}`
     );
     voter.faceEnrolled = true;
     voter.status = 'verified';
-    addActivity(
-      voter.faceVersion === 2
-        ? `5-angle Face ID locked for ${voter.studentId}`
-        : `Face ID locked for ${voter.studentId}`
-    );
+    addActivity(`5-angle Face ID (v3) locked for ${voter.studentId}`);
     saveState();
     broadcastUpdate();
 
-    const faceProofToken = signToken({ kind: 'face_proof', voterId: voter.id, similarity: 1 }, 15 * 60);
+    const faceProofToken = signToken(
+      { kind: 'face_proof', voterId: voter.id, similarity: 1 },
+      15 * 60
+    );
     return res.json({
       ok: true,
       voter: sanitizeVoter(voter),
@@ -1707,88 +1769,95 @@ async function startServer() {
     const voter = requireVoter(req);
     if (!voter) return res.status(401).json({ error: 'Voter sign-in required.' });
 
-    if (!voter.faceEnrolled || voter.faceTemplate.length !== 64) {
+    if (!voter.faceEnrolled) {
       return res.status(409).json({
         error: 'No Face ID registered yet. Complete your one-time face enrollment first.',
       });
     }
-    const descriptor = req.body?.descriptor;
-    if (!isValidDescriptor64(descriptor)) {
-      return res.status(400).json({ error: 'Invalid live facial descriptor.' });
-    }
 
-    const method = req.body?.method === 'photo_fallback' ? 'photo_fallback' : 'liveness_5pose';
-
-    // Never allow a static uploaded photo to bypass an enrolled 5-angle live Face ID
-    if (voter.faceVersion === 2 && method === 'photo_fallback') {
-      return res.status(403).json({
-        matched: false,
-        error: 'This profile requires a live 5-angle camera Face ID scan. Static photo upload is disabled.',
+    // Legacy V1/V2 pixel-grid profiles must be reset once in Admin to enroll on FaceNet v3
+    if (voter.faceVersion !== 3 || voter.faceTemplate128?.length !== 128) {
+      return res.status(409).json({
+        error:
+          'Your saved Face ID uses an older scan format. Ask the Admin to click Reset Face ID (Manage voters → Edit voter) once to upgrade to the new 5-angle Face ID scanner.',
       });
     }
 
-    let liveAngles: Partial<Record<ServerFacePose, number[]>> | undefined;
-    if (method === 'liveness_5pose') {
-      const liveCheck = verifyFivePoseLiveness(req.body || {});
-      if (!liveCheck.ok) {
-        return res.status(403).json({ matched: false, error: liveCheck.error });
-      }
-      liveAngles = liveCheck.angleDescriptors;
+    const method = req.body?.method === 'photo_fallback' ? 'photo_fallback' : 'liveness_5pose';
+    if (method === 'photo_fallback') {
+      return res.status(403).json({
+        matched: false,
+        error:
+          'This profile requires a live 5-angle camera Face ID scan. Static photo upload is disabled.',
+      });
     }
 
-    const liveEdge = isValidDescriptor64(req.body?.edgeDescriptor)
-      ? req.body.edgeDescriptor
-      : null;
+    if (req.body?.modelVersion !== 'facenet128_v3') {
+      return res.status(400).json({
+        error: 'Please refresh the page to use the upgraded 5-angle Face ID scanner.',
+      });
+    }
 
-    const own = computeFaceMatchScore(voter, descriptor, liveEdge, liveAngles);
-    const finalSim = own.finalSim;
-    const passed = own.isV2
-      ? finalSim >= 0.82 && own.centerSim >= 0.80
-      : own.centerSim >= 0.84;
+    const descriptor = req.body?.descriptor;
+    if (!isValidDescriptor128(descriptor)) {
+      return res.status(400).json({ error: 'Invalid live 128-point Face ID descriptor.' });
+    }
 
-    // Cross-profile check: find if the live face matches a DIFFERENT enrolled voter strongly
-    let bestOtherSim = -1;
+    const liveCheck = verifyFivePoseLivenessV3(req.body || {});
+    if (!liveCheck.ok) {
+      return res.status(403).json({ matched: false, error: liveCheck.error });
+    }
+
+    const normalizedCenter = normalizeDescriptor128(descriptor);
+    const liveAngles = liveCheck.angleDescriptors;
+
+    const own = computeFaceNetDistance(voter, normalizedCenter, liveAngles);
+    const passed = own.centerDist <= 0.54 && own.effectiveDist <= 0.56;
+    const simPct = faceDistanceToPct(own.effectiveDist);
+
+    // Cross-profile impostor check across all other V3 enrolled voters
+    let bestOtherDist = Number.POSITIVE_INFINITY;
     for (const other of state.voters) {
-      if (other.id === voter.id || !other.faceEnrolled || other.faceTemplate.length !== 64) {
+      if (
+        other.id === voter.id ||
+        !other.faceEnrolled ||
+        other.faceVersion !== 3 ||
+        other.faceTemplate128?.length !== 128
+      ) {
         continue;
       }
-      const otherScore = computeFaceMatchScore(other, descriptor, liveEdge, liveAngles);
-      if (otherScore.finalSim > bestOtherSim) {
-        bestOtherSim = otherScore.finalSim;
+      const otherScore = computeFaceNetDistance(other, normalizedCenter, liveAngles);
+      if (otherScore.effectiveDist < bestOtherDist) {
+        bestOtherDist = otherScore.effectiveDist;
       }
     }
 
-    if (bestOtherSim >= 0.84 && bestOtherSim > finalSim + 0.03) {
+    if (bestOtherDist <= 0.48 && bestOtherDist + 0.06 < own.effectiveDist) {
       addActivity(`Blocked cross-profile Face ID attempt on ${voter.studentId}`);
       saveState();
       return res.status(403).json({
         matched: false,
-        similarity: Number((Math.max(0, finalSim) * 100).toFixed(1)),
+        similarity: simPct,
         error:
           'This Face ID belongs to a different voter profile. Only the enrolled student can vote on this account.',
       });
     }
 
     if (!passed) {
-      const simPct = Number((Math.max(0, finalSim) * 100).toFixed(1));
-      const legacyHint =
-        voter.faceVersion !== 2
-          ? ' Your saved profile uses an older scan format — ask the Admin to click "Reset Face ID" in Manage voters → Edit voter so you can re-enroll with the new 5-angle scanner.'
-          : ' Try even front lighting and center your face inside the dashed oval.';
       return res.status(403).json({
         matched: false,
         similarity: simPct,
-        error: `Face did not match (${simPct}%).${legacyHint}`,
+        error: `Face did not match (${simPct}%). Look directly into the camera in even lighting with your full face inside the oval.`,
       });
     }
 
     const faceProofToken = signToken(
-      { kind: 'face_proof', voterId: voter.id, similarity: finalSim },
+      { kind: 'face_proof', voterId: voter.id, similarity: simPct / 100 },
       15 * 60
     );
     return res.json({
       matched: true,
-      similarity: Number((finalSim * 100).toFixed(1)),
+      similarity: simPct,
       faceProofToken,
     });
   });
@@ -2004,6 +2073,14 @@ async function startServer() {
       } catch {
         return next();
       }
+    });
+    app.get('/manifest.webmanifest', (_req: Request, res: Response, next) => {
+      const manifestPath = path.resolve(process.cwd(), 'dist', 'manifest.webmanifest');
+      if (fs.existsSync(manifestPath)) {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        return res.sendFile(manifestPath);
+      }
+      return next();
     });
     app.use(vite.middlewares);
   } else {
