@@ -192,6 +192,10 @@ function AppShell() {
           setAdminOverview(null);
           setRoute('home');
         }}
+        onCredentialsUpdated={(newToken, updatedOverview) => {
+          setAdminToken(newToken);
+          setAdminOverview(updatedOverview);
+        }}
         onServerVerify={handleServerVerify}
       />
     );

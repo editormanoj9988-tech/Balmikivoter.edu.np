@@ -65,6 +65,30 @@ export interface PoseBaseline {
   centerDescriptor: number[];
 }
 
+export type LiveFaceExpression =
+  | 'IDLE'
+  | 'TRACKING'
+  | 'WINK'
+  | 'BLINK'
+  | 'SMILE'
+  | 'OPEN'
+  | 'LEFT'
+  | 'RIGHT'
+  | 'UP'
+  | 'DOWN';
+
+export interface LiveFaceTelemetry {
+  yaw: number; // -1 (left) .. +1 (right) in mirrored selfie view
+  pitch: number; // ~0.25 (up) .. ~0.70 (down)
+  roll: number; // radians, negative = tilted toward screen left
+  leftEyeOpen: number; // 0 (closed) .. 1 (open) — viewer left eye (mirrored)
+  rightEyeOpen: number; // 0 (closed) .. 1 (open) — viewer right eye (mirrored)
+  mouthOpen: number; // 0 (closed) .. 1 (open)
+  smile: number; // 0 (neutral) .. 1 (wide smile)
+  jawRatio: number; // subtle face width factor (~0.92..1.09)
+  expression: LiveFaceExpression;
+}
+
 export interface FaceAnalysisResult {
   detected: boolean;
   multipleFaces: boolean;
@@ -75,6 +99,7 @@ export interface FaceAnalysisResult {
   message: string;
   descriptor: number[] | null; // 128-dim FaceNet embedding
   box?: { x: number; y: number; width: number; height: number };
+  telemetry?: LiveFaceTelemetry;
 }
 
 export interface PoseMatchEvaluation {
@@ -172,6 +197,114 @@ function computeYawPitch(landmarks: faceapi.FaceLandmarks68): PoseMetric {
   };
 }
 
+function pointDist(a: { x: number; y: number }, b: { x: number; y: number }): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function eyeAspectRatio(eye: faceapi.Point[]): number {
+  if (eye.length < 6) return 0.28;
+  const v1 = pointDist(eye[1], eye[5]);
+  const v2 = pointDist(eye[2], eye[4]);
+  const h = Math.max(1, pointDist(eye[0], eye[3]));
+  return (v1 + v2) / (2 * h);
+}
+
+function computeLiveFaceTelemetry(
+  landmarks: faceapi.FaceLandmarks68,
+  yaw: number,
+  pitch: number
+): LiveFaceTelemetry {
+  const pts = landmarks.positions;
+  const leftEye = landmarks.getLeftEye(); // viewer-left on mirrored canvas
+  const rightEye = landmarks.getRightEye(); // viewer-right on mirrored canvas
+  const mouth = landmarks.getMouth();
+
+  const avgPoint = (arr: faceapi.Point[]) => ({
+    x: arr.reduce((s, p) => s + p.x, 0) / Math.max(1, arr.length),
+    y: arr.reduce((s, p) => s + p.y, 0) / Math.max(1, arr.length),
+  });
+
+  const leftCenter = avgPoint(leftEye);
+  const rightCenter = avgPoint(rightEye);
+  const eyeCenter = {
+    x: (leftCenter.x + rightCenter.x) / 2,
+    y: (leftCenter.y + rightCenter.y) / 2,
+  };
+
+  // Head side-tilt roll angle (radians)
+  const roll = Math.atan2(rightCenter.y - leftCenter.y, rightCenter.x - leftCenter.x);
+
+  // Eye Aspect Ratio -> normalized openness 0 (shut) .. 1 (open)
+  const leftEar = eyeAspectRatio(leftEye);
+  const rightEar = eyeAspectRatio(rightEye);
+  const normOpen = (ear: number) => Math.max(0, Math.min(1, (ear - 0.175) / 0.11));
+  const leftEyeOpen = normOpen(leftEar);
+  const rightEyeOpen = normOpen(rightEar);
+
+  // Subtle face width factor from jaw edges vs eye-to-chin height
+  const jawWidth = pointDist(pts[0], pts[16]);
+  const faceHeight = Math.max(1, pointDist(eyeCenter, pts[8]) * 1.72);
+  const jawRatio = Math.max(0.92, Math.min(1.09, 0.88 + (jawWidth / faceHeight) * 0.14));
+
+  // Mouth openness & gentle smile detection
+  let mouthOpen = 0;
+  let smile = 0;
+  if (mouth.length >= 20) {
+    const outerWidth = Math.max(1, pointDist(mouth[0], mouth[6]));
+    const innerHeight = pointDist(mouth[14], mouth[18]);
+    const mar = innerHeight / outerWidth;
+    mouthOpen = Math.max(0, Math.min(1, (mar - 0.12) / 0.36));
+
+    // Smile ratio: mouth width relative to jaw width
+    const widthRatio = outerWidth / Math.max(1, jawWidth);
+    // Corner lift relative to center upper lip
+    const cornerAvgY = (mouth[0].y + mouth[6].y) / 2;
+    const centerLipY = (mouth[14].y + mouth[18].y) / 2;
+    const cornerLift = Math.max(0, (centerLipY - cornerAvgY) / outerWidth);
+    smile = Math.max(
+      0,
+      Math.min(1, (widthRatio - 0.37) * 5.2 + cornerLift * 3.8)
+    );
+  }
+
+  // Expression badge priority (matches clean live WINK / BLINK / pose callouts)
+  let expression: LiveFaceExpression = 'TRACKING';
+  const relativelyLevel = Math.abs(yaw) < 0.38 && pitch < 0.63;
+  if (relativelyLevel && leftEyeOpen < 0.36 && rightEyeOpen < 0.36) {
+    expression = 'BLINK';
+  } else if (
+    relativelyLevel &&
+    ((leftEyeOpen < 0.38 && rightEyeOpen > 0.56 && rightEyeOpen - leftEyeOpen > 0.25) ||
+      (rightEyeOpen < 0.38 && leftEyeOpen > 0.56 && leftEyeOpen - rightEyeOpen > 0.25))
+  ) {
+    expression = 'WINK';
+  } else if (mouthOpen > 0.42) {
+    expression = 'OPEN';
+  } else if (smile > 0.52) {
+    expression = 'SMILE';
+  } else if (yaw < -0.18) {
+    expression = 'LEFT';
+  } else if (yaw > 0.18) {
+    expression = 'RIGHT';
+  } else if (pitch < 0.36) {
+    expression = 'UP';
+  } else if (pitch > 0.55) {
+    expression = 'DOWN';
+  }
+
+  return {
+    yaw,
+    pitch,
+    roll: Number(roll.toFixed(4)),
+    leftEyeOpen: Number(leftEyeOpen.toFixed(3)),
+    rightEyeOpen: Number(rightEyeOpen.toFixed(3)),
+    mouthOpen: Number(mouthOpen.toFixed(3)),
+    smile: Number(smile.toFixed(3)),
+    jawRatio: Number(jawRatio.toFixed(3)),
+    expression,
+  };
+}
+
 const detectorOptions = new faceapi.TinyFaceDetectorOptions({
   inputSize: 224,
   scoreThreshold: 0.45,
@@ -253,6 +386,7 @@ async function analyzeCanvas(canvas: HTMLCanvasElement): Promise<FaceAnalysisRes
   }
 
   const { yaw, pitch } = computeYawPitch(det.landmarks);
+  const telemetry = computeLiveFaceTelemetry(det.landmarks, yaw, pitch);
   const descriptor = Array.from(det.descriptor).map((n) => Number(n.toFixed(6)));
 
   return {
@@ -270,6 +404,7 @@ async function analyzeCanvas(canvas: HTMLCanvasElement): Promise<FaceAnalysisRes
       width: box.width / canvas.width,
       height: box.height / canvas.height,
     },
+    telemetry,
   };
 }
 

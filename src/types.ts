@@ -123,6 +123,15 @@ export interface AdminOverviewData {
   activityLog: ActivityLogEntry[];
   blocks: ElectionBlock[];
   smtpConfigured: boolean;
+  smtpStatus?: {
+    configured: boolean;
+    hasHost: boolean;
+    hasUser: boolean;
+    hasPass: boolean;
+    hasValidFrom: boolean;
+    port: number;
+  };
+  envCredentialsManaged?: boolean;
   updatedAt: string;
 }
 

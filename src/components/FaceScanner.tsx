@@ -22,9 +22,11 @@ import {
   POSE_SEQUENCE,
   type FaceAnalysisResult,
   type FacePose,
+  type LiveFaceTelemetry,
   type PoseBaseline,
   type PoseMetric,
 } from '../lib/faceBiometrics';
+import { Live3DFaceTwin } from './Live3DFaceTwin';
 
 interface FaceScannerProps {
   voterToken: string;
@@ -71,6 +73,7 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
   const pausedRef = useRef<boolean>(false);
   const inFlightRef = useRef<boolean>(false);
   const scanSessionRef = useRef<number>(0);
+  const telemetryRef = useRef<LiveFaceTelemetry | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraDenied, setCameraDenied] = useState(false);
@@ -93,6 +96,7 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
       streamRef.current = null;
     }
     if (videoRef.current) videoRef.current.srcObject = null;
+    telemetryRef.current = null;
     setCameraActive(false);
     setModelLoading(false);
   }, []);
@@ -109,6 +113,7 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
     holdTicksRef.current = 0;
     pausedRef.current = false;
     inFlightRef.current = false;
+    telemetryRef.current = null;
 
     setActivePose('center');
     setCompletedPoses([]);
@@ -200,6 +205,7 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
           }
 
           setFaceDetected(result.detected);
+          telemetryRef.current = result.detected && result.telemetry ? result.telemetry : null;
 
           const currentTarget = activePoseRef.current;
           const evalRes = evaluateTargetPose(result, baselineRef.current, currentTarget);
@@ -306,7 +312,7 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
           }
         }
       })();
-    }, 220);
+    }, 150);
 
     return () => {
       cancelled = true;
@@ -444,7 +450,7 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
   const allDone = completedPoses.length === POSE_SEQUENCE.length;
 
   return (
-    <div className="max-w-lg mx-auto blc-card p-7 sm:p-9 space-y-5">
+    <div className="max-w-3xl mx-auto blc-card p-6 sm:p-8 space-y-5">
       {onBack && (
         <button
           type="button"
@@ -480,17 +486,19 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
         )}
       </div>
 
-      {/* Espresso viewport with always-mounted <video> so Android/Safari play() never hangs */}
-      <div className="relative bg-[#3A1F14] rounded-2xl overflow-hidden aspect-[4/3] flex items-center justify-center">
-        <video
-          ref={videoRef}
-          autoPlay
-          muted
-          playsInline
-          className={`absolute inset-0 w-full h-full object-cover scale-x-[-1] transition-opacity duration-200 ${
-            cameraActive ? 'opacity-100' : 'opacity-0'
-          }`}
-        />
+      {/* Side-by-side Live Camera + Sculpted 3D Face Twin */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+        {/* Espresso viewport with always-mounted <video> so Android/Safari play() never hangs */}
+        <div className="relative bg-[#3A1F14] rounded-2xl overflow-hidden aspect-[4/3] flex items-center justify-center">
+          <video
+            ref={videoRef}
+            autoPlay
+            muted
+            playsInline
+            className={`absolute inset-0 w-full h-full object-cover scale-x-[-1] transition-opacity duration-200 ${
+              cameraActive ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
 
         {cameraActive && (
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#2B1810]/70 via-transparent to-[#2B1810]/25" />
@@ -598,6 +606,16 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
             </span>
           </div>
         )}
+        </div>
+
+        {/* Live sculpted matte sky-blue 3D face twin mirroring head turn, wink, blink & smile */}
+        <Live3DFaceTwin
+          telemetryRef={telemetryRef}
+          active={cameraActive}
+          faceDetected={faceDetected}
+          scanComplete={allDone}
+          activePose={activePose}
+        />
       </div>
 
       {/* Compact 5-step Face ID checklist */}
@@ -626,8 +644,9 @@ export function FaceScanner({ voterToken, faceEnrolled, onBack, onSuccess }: Fac
       </div>
 
       <p className="text-sm text-[#2B1810]">
-        <strong className="font-semibold">Liveness check:</strong> look straight, then turn slightly
-        left, right, up, and down to verify automatically.
+        <strong className="font-semibold">Live 3D check:</strong> look straight, then turn slightly
+        left, right, up, and down. Try winking, blinking, or smiling to watch your 3D face mirror
+        you in real time.
       </p>
 
       {errorMsg && (

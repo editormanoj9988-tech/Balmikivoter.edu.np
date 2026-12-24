@@ -13,12 +13,21 @@ import {
   type SafeVoter,
 } from '../types';
 import { BlockchainExplorer } from './BlockchainExplorer';
+import { GoogleSignInButton } from './GoogleSignInButton';
+import {
+  clearCachedGmailToken,
+  connectGmailAccount,
+  disconnectGmailAccount,
+  getCachedGmailToken,
+  subscribeGmailAuth,
+} from '../lib/gmailAuth';
 
 interface AdminPortalProps {
   adminToken: string;
   initialOverview: AdminOverviewData;
   publicUpdateSignal: string;
   onLogout: () => void;
+  onCredentialsUpdated?: (token: string, overview: AdminOverviewData) => void;
   onServerVerify: () => Promise<ChainVerificationResult>;
 }
 
@@ -80,6 +89,7 @@ export function AdminPortal({
   initialOverview,
   publicUpdateSignal,
   onLogout,
+  onCredentialsUpdated,
   onServerVerify,
 }: AdminPortalProps) {
   const [section, setSection] = useState<AdminSection>('dashboard');
@@ -129,9 +139,24 @@ export function AdminPortal({
   const [aiHistory, setAiHistory] = useState<Array<{ q: string; a: string; isError?: boolean }>>([]);
   const [aiBusy, setAiBusy] = useState(false);
 
-  // Admin profile password change
+  // Admin profile ID & password change + SMTP test
+  const [newAdminId, setNewAdminId] = useState(initialOverview.adminUsername);
   const [curPw, setCurPw] = useState('');
   const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [testOtpEmail, setTestOtpEmail] = useState('');
+  const [testOtpBusy, setTestOtpBusy] = useState(false);
+  const [gmailConnected, setGmailConnected] = useState(Boolean(getCachedGmailToken()));
+  const [gmailEmail, setGmailEmail] = useState('');
+  const [gmailBusy, setGmailBusy] = useState(false);
+  const [confirmGmailSendTo, setConfirmGmailSendTo] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeGmailAuth((state) => {
+      setGmailConnected(state.connected);
+      setGmailEmail(state.email || '');
+    });
+  }, []);
 
   const authHeaders = useMemo(
     () => ({
@@ -515,21 +540,116 @@ export function AdminPortal({
     }
   };
 
-  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+  const handleChangeAdminCredentials = async (e: React.FormEvent) => {
     e.preventDefault();
-    const resp = await fetch('/api/admin/auth/change-password', {
+    if (newPw && newPw !== confirmPw) {
+      showMsg('err', 'New password and confirm password do not match.');
+      return;
+    }
+    const resp = await fetch('/api/admin/auth/change-credentials', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ currentPassword: curPw, newPassword: newPw }),
+      body: JSON.stringify({
+        currentPassword: curPw,
+        newUsername: newAdminId.trim(),
+        newPassword: newPw,
+      }),
     });
     const data = await resp.json();
     if (!resp.ok) {
-      showMsg('err', data.error || 'Could not update password.');
+      showMsg('err', data.error || 'Could not update admin ID or password.');
       return;
+    }
+    if (data.overview) {
+      setOverview(data.overview);
+      setNewAdminId(data.overview.adminUsername);
+    }
+    if (data.token && data.overview && onCredentialsUpdated) {
+      onCredentialsUpdated(data.token, data.overview);
     }
     setCurPw('');
     setNewPw('');
-    showMsg('ok', 'Admin password updated.');
+    setConfirmPw('');
+    showMsg('ok', `Admin login updated (ID: ${data.username || newAdminId.trim()}).`);
+  };
+
+  const handleConnectGmail = async () => {
+    setGmailBusy(true);
+    try {
+      const { email } = await connectGmailAccount();
+      setGmailConnected(true);
+      setGmailEmail(email);
+      if (!testOtpEmail) setTestOtpEmail(email);
+      showMsg('ok', `Gmail connected (${email}). You can now send real OTP emails.`);
+    } catch {
+      showMsg('err', 'Google sign-in was cancelled or blocked. Allow pop-ups and try again.');
+    } finally {
+      setGmailBusy(false);
+    }
+  };
+
+  const handleSendTestOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = testOtpEmail.trim();
+    if (!target) return;
+    // If Gmail OAuth is connected (and SMTP is not overriding), ask explicit confirmation first
+    if (!overview.smtpConfigured && gmailConnected) {
+      setConfirmGmailSendTo(target);
+      return;
+    }
+    setTestOtpBusy(true);
+    try {
+      const resp = await fetch('/api/admin/smtp/test', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ toEmail: target }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showMsg('err', data.error || 'Could not send test OTP email.');
+        return;
+      }
+      showMsg('ok', data.message || 'Test OTP email sent.');
+    } catch {
+      showMsg('err', 'Network error while testing email OTP.');
+    } finally {
+      setTestOtpBusy(false);
+    }
+  };
+
+  const handleConfirmGmailTestSend = async () => {
+    const target = confirmGmailSendTo;
+    if (!target) return;
+    setConfirmGmailSendTo(null);
+    const gmailToken = getCachedGmailToken();
+    if (!gmailToken) {
+      showMsg('err', 'Please reconnect your Gmail account first.');
+      return;
+    }
+    setTestOtpBusy(true);
+    try {
+      const resp = await fetch('/api/admin/gmail/test', {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'X-Gmail-Access-Token': gmailToken,
+        },
+        body: JSON.stringify({ toEmail: target }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (data.gmailAuthExpired) {
+          clearCachedGmailToken();
+        }
+        showMsg('err', data.error || 'Could not send test OTP via Gmail.');
+        return;
+      }
+      showMsg('ok', data.message || `Test OTP sent via Gmail to ${target}.`);
+    } catch {
+      showMsg('err', 'Network error while sending test OTP via Gmail.');
+    } finally {
+      setTestOtpBusy(false);
+    }
   };
 
   const barColors = ['#3A1F14', '#9A422D', '#C49335'];
@@ -1438,45 +1558,212 @@ export function AdminPortal({
             <h1 className="text-4xl font-bold text-[#2B1810] tracking-tight">Admin profile</h1>
 
             <div className="grid lg:grid-cols-2 gap-6">
-              <div className="blc-card p-6 space-y-3">
-                <h2 className="text-lg font-bold text-[#2B1810]">Account details</h2>
-                <p className="text-sm text-[#4D3B32]">
-                  Username: <span className="font-mono font-semibold">{overview.adminUsername}</span>
-                </p>
-                <p className="text-sm text-[#4D3B32]">
-                  Role: Election Administrator, Balmiki Lincoln College
-                </p>
-                <p className="text-sm text-[#4D3B32]">
-                  Email OTP delivery:{' '}
-                  <span className="blc-pill">
-                    {overview.smtpConfigured ? 'SMTP live' : 'Preview inbox'}
-                  </span>
-                </p>
+              <div className="blc-card p-6 space-y-4">
+                <div className="space-y-2.5">
+                  <h2 className="text-lg font-bold text-[#2B1810]">Account details</h2>
+                  <p className="text-sm text-[#4D3B32]">
+                    Username: <span className="font-mono font-semibold">{overview.adminUsername}</span>
+                  </p>
+                  <p className="text-sm text-[#4D3B32]">
+                    Role: Election Administrator, Balmiki Lincoln College
+                  </p>
+                  <p className="text-sm text-[#4D3B32]">
+                    Email OTP delivery:{' '}
+                    <span className="blc-pill">
+                      {overview.smtpConfigured
+                        ? 'Gmail / SMTP live'
+                        : gmailConnected
+                        ? 'Gmail connected'
+                        : 'Preview code mode'}
+                    </span>
+                  </p>
+                </div>
+
+                {/* Real Gmail connection (no App Password needed) */}
+                <div className="rounded-xl bg-[#FAF7F2] border border-[#E7DDD2] p-3.5 space-y-2.5 text-xs text-[#4D3B32]">
+                  <p className="font-semibold text-[#2B1810]">
+                    Real Gmail delivery (Google Sign-In)
+                  </p>
+                  {gmailConnected ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[#166534] font-medium">
+                        ✓ Connected: {gmailEmail}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void disconnectGmailAccount()}
+                        className="text-[#9A422D] underline font-medium"
+                      >
+                        Disconnect
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="text-[#5C463B] leading-relaxed">
+                        Connect your Google account below to send real 6-digit OTP emails directly
+                        through Gmail without needing an App Password.
+                      </p>
+                      <GoogleSignInButton
+                        onClick={() => void handleConnectGmail()}
+                        disabled={gmailBusy}
+                        label={gmailBusy ? 'Connecting Gmail…' : 'Sign in with Google'}
+                      />
+                    </>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-[#FAF7F2] border border-[#E7DDD2] p-3.5 space-y-2 text-xs text-[#4D3B32]">
+                  <p className="font-semibold text-[#2B1810]">
+                    Optional college SMTP (Settings → Secrets)
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <span>{overview.smtpStatus?.hasHost ? '✓' : '✗'} SMTP_HOST (smtp.gmail.com)</span>
+                    <span>{overview.smtpStatus?.hasUser ? '✓' : '✗'} SMTP_USER (your Gmail)</span>
+                    <span>{overview.smtpStatus?.hasPass ? '✓' : '✗'} SMTP_PASS (App Password)</span>
+                    <span>{overview.smtpStatus?.hasValidFrom ? '✓' : '✗'} SMTP_FROM (valid email)</span>
+                  </div>
+                </div>
+
+                <form onSubmit={(e) => void handleSendTestOtp(e)} className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="email"
+                    required
+                    value={testOtpEmail}
+                    onChange={(e) => setTestOtpEmail(e.target.value)}
+                    placeholder="Test email (e.g. your Gmail)"
+                    className="blc-input flex-1 text-sm"
+                  />
+                  <button
+                    type="submit"
+                    disabled={testOtpBusy}
+                    className="blc-btn-outline px-4 py-2 text-xs font-semibold whitespace-nowrap"
+                  >
+                    {testOtpBusy ? 'Sending…' : 'Send test OTP'}
+                  </button>
+                </form>
+
+                {confirmGmailSendTo && (
+                  <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+                    <div className="blc-card w-full max-w-sm p-6 space-y-4">
+                      <h3 className="text-lg font-bold text-[#2B1810]">Confirm Gmail test email</h3>
+                      <p className="text-sm text-[#4D3B32] leading-relaxed">
+                        Send a real 6-digit test OTP email to{' '}
+                        <strong className="font-mono">{confirmGmailSendTo}</strong> from your
+                        connected Gmail account ({gmailEmail})?
+                      </p>
+                      <div className="flex justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmGmailSendTo(null)}
+                          className="blc-btn-outline px-4 py-2 text-xs"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleConfirmGmailTestSend()}
+                          className="blc-btn-primary px-5 py-2 text-xs"
+                        >
+                          Confirm &amp; send
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              <form onSubmit={(e) => void handleChangeAdminPassword(e)} className="blc-card p-6 space-y-4">
-                <h2 className="text-lg font-bold text-[#2B1810]">Change password</h2>
-                <input
-                  type="password"
-                  required
-                  value={curPw}
-                  onChange={(e) => setCurPw(e.target.value)}
-                  placeholder="Current password"
-                  className="blc-input"
-                />
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPw}
-                  onChange={(e) => setNewPw(e.target.value)}
-                  placeholder="New password (min 8 chars)"
-                  className="blc-input"
-                />
-                <button type="submit" className="blc-btn-primary px-5 py-2.5 text-sm">
-                  Update password
-                </button>
-              </form>
+              {overview.envCredentialsManaged ? (
+                <div className="blc-card p-6 space-y-3">
+                  <h2 className="text-lg font-bold text-[#2B1810]">Change Admin ID &amp; password</h2>
+                  <p className="text-sm text-[#4D3B32] leading-relaxed">
+                    Your admin login is currently managed by <span className="font-mono font-medium">ADMIN_USERNAME</span>{' '}
+                    and <span className="font-mono font-medium">ADMIN_PASSWORD</span> in <strong>Settings → Secrets</strong>.
+                  </p>
+                  <p className="text-xs text-[#5C463B] bg-[#FAF7F2] border border-[#E7DDD2] rounded-xl p-3.5 leading-relaxed">
+                    To change your ID or password directly in <strong>Settings → Secrets</strong>, update those two
+                    values and restart. If you remove <span className="font-mono">ADMIN_PASSWORD</span> from Secrets,
+                    you can change both your Admin ID and password right here in this panel.
+                  </p>
+                </div>
+              ) : (
+                <form
+                  onSubmit={(e) => void handleChangeAdminCredentials(e)}
+                  className="blc-card p-6 space-y-4"
+                >
+                  <div>
+                    <h2 className="text-lg font-bold text-[#2B1810]">Change Admin ID &amp; password</h2>
+                    <p className="text-xs text-[#5C463B] mt-0.5">
+                      Update your login ID, password, or both. Enter your current password to confirm.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#5C463B] mb-1">
+                      Current password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={curPw}
+                      onChange={(e) => setCurPw(e.target.value)}
+                      placeholder="Enter current password"
+                      autoComplete="current-password"
+                      className="blc-input"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#5C463B] mb-1">
+                      Admin ID (username)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={64}
+                      value={newAdminId}
+                      onChange={(e) => setNewAdminId(e.target.value)}
+                      placeholder="Admin ID (3–64 chars)"
+                      autoComplete="username"
+                      className="blc-input"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#5C463B] mb-1">
+                      New password <span className="text-[#8A766B]">(optional, min 8 chars)</span>
+                    </label>
+                    <input
+                      type="password"
+                      minLength={8}
+                      maxLength={128}
+                      value={newPw}
+                      onChange={(e) => setNewPw(e.target.value)}
+                      placeholder="Leave blank to keep current password"
+                      autoComplete="new-password"
+                      className="blc-input"
+                    />
+                  </div>
+                  {newPw.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-medium text-[#5C463B] mb-1">
+                        Confirm new password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        maxLength={128}
+                        value={confirmPw}
+                        onChange={(e) => setConfirmPw(e.target.value)}
+                        placeholder="Re-enter new password"
+                        autoComplete="new-password"
+                        className="blc-input"
+                      />
+                    </div>
+                  )}
+                  <button type="submit" className="blc-btn-primary px-5 py-2.5 text-sm">
+                    Save login details
+                  </button>
+                </form>
+              )}
             </div>
 
             <BlockchainExplorer blocks={overview.blocks} onServerVerify={onServerVerify} />

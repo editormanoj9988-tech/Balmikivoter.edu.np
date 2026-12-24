@@ -44,7 +44,7 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
   // OTP state
   const [otpChallengeId, setOtpChallengeId] = useState('');
   const [maskedEmail, setMaskedEmail] = useState('');
-  const [otpDeliveryMode, setOtpDeliveryMode] = useState<'smtp' | 'preview' | ''>('');
+  const [otpDeliveryMode, setOtpDeliveryMode] = useState<'smtp' | 'gmail_api' | 'preview' | ''>('');
   const [otpPreviewCode, setOtpPreviewCode] = useState('');
   const [otpInput, setOtpInput] = useState('');
   const [otpExpiresSec, setOtpExpiresSec] = useState(300);
@@ -319,16 +319,29 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
               </p>
             </div>
 
-            {otpDeliveryMode === 'smtp' && !otpError && (
-              <div className="rounded-xl bg-[#E9F7EF] border border-[#5BD68F] px-4 py-3 text-sm text-[#166534]">
-                ✓ A 6-digit verification code was sent to your registered email inbox (check Spam/Junk too).
+            {otpBusy && !otpChallengeId && !otpError && (
+              <div className="rounded-xl bg-[#FAF7F2] border border-[#E7DDD2] px-4 py-3 text-sm text-[#4D3B32]">
+                Sending a 6-digit verification code to your registered email…
               </div>
             )}
 
-            {otpPreviewCode && (
-              <div className="rounded-xl bg-[#F6EBC5] border border-[#E7D39C] px-4 py-3 text-sm text-[#4A3410]">
-                Preview mail code (add SMTP secrets in Settings → Secrets to send real emails):{' '}
-                <strong className="font-mono tracking-widest select-all">{otpPreviewCode}</strong>
+            {otpDeliveryMode === 'smtp' && otpChallengeId && !otpError && (
+              <div className="rounded-xl bg-[#E9F7EF] border border-[#5BD68F] px-4 py-3 text-sm text-[#166534]">
+                ✓ A 6-digit verification code was sent to{' '}
+                <strong>{maskedEmail || voter.email}</strong>. Check your Inbox (and Spam/Junk
+                folder).
+              </div>
+            )}
+
+            {otpPreviewCode && !otpError && (
+              <div className="rounded-xl bg-[#F6EBC5] border border-[#E7D39C] px-4 py-3 text-sm text-[#4A3410] space-y-1">
+                <p className="text-xs leading-relaxed">
+                  Email sending is currently in preview mode while the college email sender is being
+                  set up. Temporary code:{' '}
+                  <strong className="font-mono tracking-widest select-all text-sm">
+                    {otpPreviewCode}
+                  </strong>
+                </p>
               </div>
             )}
 
@@ -349,31 +362,37 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
                 />
               </div>
 
-              <p className="text-sm text-[#4D3B32] tabular-nums">
-                Expires in {formatTimer(otpExpiresSec)}. Resend available in {formatTimer(otpResendSec)}.
-              </p>
+              {otpChallengeId && (
+                <p className="text-sm text-[#4D3B32] tabular-nums">
+                  Expires in {formatTimer(otpExpiresSec)}. Resend available in {formatTimer(otpResendSec)}.
+                </p>
+              )}
 
               {otpError && (
-                <p className="text-sm text-[#7F1D1D] flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
+                <p className="text-sm text-[#7F1D1D] flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{otpError}</span>
                 </p>
               )}
 
               <button
                 type="submit"
-                disabled={otpBusy || otpInput.length !== 6}
+                disabled={otpBusy || !otpChallengeId || otpInput.length !== 6}
                 className="blc-btn-primary w-full py-3 text-sm"
               >
-                {otpBusy ? 'Verifying…' : 'Verify OTP and proceed to voting'}
+                {otpBusy && otpChallengeId ? 'Verifying…' : 'Verify OTP and proceed to voting'}
               </button>
               <button
                 type="button"
-                disabled={otpBusy || otpResendSec > 0}
+                disabled={otpBusy || (Boolean(otpChallengeId) && otpResendSec > 0)}
                 onClick={() => void sendOtp()}
                 className="blc-btn-outline w-full py-3 text-sm"
               >
-                Resend OTP
+                {otpBusy && !otpChallengeId
+                  ? 'Sending OTP…'
+                  : !otpChallengeId
+                  ? 'Send OTP code to email'
+                  : 'Resend OTP'}
               </button>
             </form>
           </div>
@@ -582,45 +601,90 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
           </div>
         )}
 
-        {/* PAGE 13: Congratulations! Your vote is cast */}
+        {/* PAGE 13: Celebratory Animated Congratulations Screen */}
         {step === 'success' && (
-          <div className="max-w-lg mx-auto blc-card p-8 sm:p-10 space-y-5">
-            <div className="w-10 h-10 rounded-full bg-[#9A422D] text-white flex items-center justify-center mx-auto">
-              <Check className="w-5 h-5" strokeWidth={2.5} />
+          <div className="max-w-lg mx-auto blc-card blc-vote-card p-8 sm:p-12 text-center space-y-6 overflow-hidden">
+            <div className="relative h-28 flex items-center justify-center">
+              {/* Subtle expanding halo rings */}
+              <span
+                aria-hidden="true"
+                className="blc-vote-ring absolute w-20 h-20 rounded-full border-4 border-[#5BD68F]"
+              />
+              <span
+                aria-hidden="true"
+                className="blc-vote-ring-delay absolute w-20 h-20 rounded-full border-2 border-[#C49335]"
+              />
+
+              {/* Festive confetti sparkles in Balmiki Lincoln College palette */}
+              {[
+                { tx: '-68px', ty: '-44px', color: '#C49335', shape: 'rounded-sm w-2.5 h-2.5' },
+                { tx: '68px', ty: '-42px', color: '#9A422D', shape: 'rounded-full w-2.5 h-2.5' },
+                { tx: '-54px', ty: '34px', color: '#2C6E49', shape: 'rounded-full w-2 h-2' },
+                { tx: '58px', ty: '30px', color: '#C49335', shape: 'rounded-sm w-2 h-3' },
+                { tx: '-22px', ty: '-62px', color: '#5BD68F', shape: 'rounded-full w-2 h-2' },
+                { tx: '24px', ty: '-60px', color: '#3A1F14', shape: 'rounded-sm w-2 h-2' },
+                { tx: '-76px', ty: '-4px', color: '#9A422D', shape: 'rounded-full w-2 h-2' },
+                { tx: '76px', ty: '-6px', color: '#5BD68F', shape: 'rounded-sm w-2.5 h-2' },
+                { tx: '0px', ty: '-68px', color: '#C49335', shape: 'rounded-full w-2.5 h-2.5' },
+                { tx: '-34px', ty: '48px', color: '#9A422D', shape: 'rounded-sm w-2 h-2' },
+                { tx: '34px', ty: '46px', color: '#2C6E49', shape: 'rounded-full w-2 h-2' },
+              ].map((dot, idx) => (
+                <span
+                  key={idx}
+                  aria-hidden="true"
+                  className={`blc-vote-confetti absolute left-1/2 top-1/2 ${dot.shape}`}
+                  style={
+                    {
+                      backgroundColor: dot.color,
+                      '--tx': dot.tx,
+                      '--ty': dot.ty,
+                    } as React.CSSProperties
+                  }
+                />
+              ))}
+
+              {/* Main animated emerald checkmark seal */}
+              <div className="blc-vote-check relative z-10 w-20 h-20 rounded-full bg-[#2C6E49] text-white shadow-lg ring-4 ring-[#E9F7EF] flex items-center justify-center">
+                <Check className="w-10 h-10" strokeWidth={3} />
+              </div>
             </div>
 
-            <div className="space-y-2">
-              <h2 className="text-3xl font-bold text-[#2B1810] tracking-tight">
+            <div className="space-y-2.5">
+              <span className="blc-pill mx-auto">Vote recorded safely</span>
+              <h2 className="text-3xl sm:text-4xl font-bold text-[#2B1810] tracking-tight">
                 Congratulations!
               </h2>
-              <h3 className="text-xl font-bold text-[#2B1810]">Your vote is cast</h3>
-              <p className="text-sm text-[#4D3B32] leading-relaxed">
-                Thank you for helping shape Balmiki Lincoln College. Your{' '}
-                {receipt?.positionType.toLowerCase() || 'election'} vote is recorded. Your choice is not shown or linked to your name.
+              <p className="text-lg font-semibold text-[#2C6E49]">
+                Thank you for voting
+              </p>
+              <p className="text-sm text-[#4D3B32] leading-relaxed max-w-sm mx-auto">
+                Your{' '}
+                {receipt?.positionType ? receipt.positionType.toLowerCase() : 'election'} vote for
+                Balmiki Lincoln College has been counted securely. Your choice stays completely
+                private.
               </p>
             </div>
 
-            {receipt && (
-              <div className="rounded-xl bg-[#FAF7F2] border border-[#EFE7DF] p-4 text-xs font-mono space-y-1 text-[#4D3B32]">
-                <p>
-                  <span className="font-sans font-semibold">Blockchain receipt:</span> Block #
-                  {receipt.blockIndex} · Nonce {receipt.nonce}
-                </p>
-                <p className="break-all text-[#9A422D]">{receipt.blockHash}</p>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedCandidateId('');
-                setActiveRaceKey('');
-                setStep('home');
-              }}
-              className="blc-btn-primary w-full py-3 text-sm"
-            >
-              Vote for next position
-            </button>
+            <div className="pt-2 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCandidateId('');
+                  setActiveRaceKey('');
+                  setStep('home');
+                }}
+                className="blc-btn-primary w-full py-3 text-sm"
+              >
+                Vote for next position
+              </button>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="blc-btn-outline w-full py-2.5 text-sm"
+              >
+                Finish &amp; sign out
+              </button>
+            </div>
           </div>
         )}
       </main>

@@ -559,6 +559,16 @@ function isValidSmtpHost(value: string | undefined): boolean {
   return trimmed === 'localhost' || /^[a-z0-9.-]+\.[a-z]{2,}$/.test(trimmed);
 }
 
+function resolveSmtpHost(): string {
+  const rawHost = process.env.SMTP_HOST?.trim() || '';
+  if (isValidSmtpHost(rawHost)) return rawHost;
+  const user = process.env.SMTP_USER?.trim().toLowerCase() || '';
+  if (user.endsWith('@gmail.com') || user.endsWith('@googlemail.com')) {
+    return 'smtp.gmail.com';
+  }
+  return '';
+}
+
 function resolveSmtpFrom(): string | null {
   const from = process.env.SMTP_FROM?.trim();
   if (isValidEmailAddress(from)) return from!;
@@ -569,11 +579,46 @@ function resolveSmtpFrom(): string | null {
 
 function isSmtpConfigured(): boolean {
   return Boolean(
-    isValidSmtpHost(process.env.SMTP_HOST) &&
+    resolveSmtpHost() &&
       process.env.SMTP_USER?.trim() &&
       process.env.SMTP_PASS?.trim() &&
       resolveSmtpFrom()
   );
+}
+
+function getSafeSmtpStatus() {
+  return {
+    configured: isSmtpConfigured(),
+    hasHost: Boolean(resolveSmtpHost()),
+    hasUser: Boolean(process.env.SMTP_USER?.trim()),
+    hasPass: Boolean(process.env.SMTP_PASS?.trim()),
+    hasValidFrom: Boolean(resolveSmtpFrom()),
+    port: (() => {
+      const p = Number(process.env.SMTP_PORT || 587);
+      return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : 587;
+    })(),
+  };
+}
+
+function formatSmtpError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: string; responseCode?: number } | null)?.code || '';
+  const respCode = (err as { responseCode?: number } | null)?.responseCode || 0;
+  if (
+    code === 'EAUTH' ||
+    respCode === 535 ||
+    respCode === 534 ||
+    /invalid login|username and password not accepted|badcredentials|application-specific password/i.test(msg)
+  ) {
+    return 'Gmail/SMTP rejected the login. For Gmail, turn on 2-Step Verification and use a 16-character Google App Password (myaccount.google.com/apppasswords) in SMTP_PASS — not your regular Gmail password.';
+  }
+  if (/ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ESOCKET/i.test(code) || /timeout|enotfound|econnrefused/i.test(msg)) {
+    return 'Could not connect to the email server. Check SMTP_HOST (use smtp.gmail.com for Gmail) and SMTP_PORT (587 or 465) in Settings → Secrets.';
+  }
+  if (/invalid sender|from address/i.test(msg)) {
+    return 'SMTP_FROM must be a valid email address (for Gmail, leave it blank or match SMTP_USER).';
+  }
+  return 'Could not send OTP email with the current SMTP settings. Check SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, and SMTP_FROM in Settings → Secrets.';
 }
 
 function escapeHtml(text: string): string {
@@ -585,16 +630,22 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function extractBareEmail(value: string): string {
+  const match = value.match(/<([^<>]+)>/);
+  return (match ? match[1] : value).trim();
+}
+
 async function sendRealOtpEmail(toEmail: string, fullName: string, otp: string): Promise<void> {
   const fromAddress = resolveSmtpFrom();
-  if (!fromAddress) {
-    throw new Error('SMTP_FROM or SMTP_USER must be a valid email address.');
+  const host = resolveSmtpHost();
+  if (!fromAddress || !host) {
+    throw new Error('SMTP_HOST, SMTP_USER, SMTP_PASS, and a valid SMTP_FROM are required.');
   }
-  const host = process.env.SMTP_HOST?.trim() || '';
   const user = process.env.SMTP_USER?.trim() || '';
   let pass = process.env.SMTP_PASS?.trim() || '';
   // Gmail App Passwords are often copied with spaces (xxxx xxxx xxxx xxxx)
-  if (host.toLowerCase().includes('gmail.com')) {
+  const isGmail = host.toLowerCase().includes('gmail.com');
+  if (isGmail) {
     pass = pass.replace(/\s+/g, '');
   }
   const parsedPort = Number(process.env.SMTP_PORT || 587);
@@ -605,17 +656,39 @@ async function sendRealOtpEmail(toEmail: string, fullName: string, otp: string):
     secure: port === 465,
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,
+    socketTimeout: 15_000,
     auth: { user, pass },
   });
 
+  // Gmail SMTP requires the From address to match the authenticated Gmail account
+  const bareConfiguredFrom = extractBareEmail(fromAddress);
+  const senderEmail = isGmail && isValidEmailAddress(user) ? user : bareConfiguredFrom;
+  const replyTo =
+    bareConfiguredFrom && bareConfiguredFrom.toLowerCase() !== senderEmail.toLowerCase()
+      ? bareConfiguredFrom
+      : undefined;
+
+  const { subject, text, html } = buildOtpEmailContent(fullName, otp);
+  await transporter.sendMail({
+    from: `"Balmiki Lincoln College Voting" <${senderEmail}>`,
+    replyTo,
+    to: toEmail,
+    subject,
+    text,
+    html,
+  });
+}
+
+function sanitizeHeaderValue(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function buildOtpEmailContent(fullName: string, otp: string) {
   const safeName = escapeHtml(fullName || 'Student');
   const safeOtp = escapeHtml(otp);
-  await transporter.sendMail({
-    from: `"Balmiki Lincoln College Voting" <${fromAddress.includes('<') ? fromAddress.match(/<([^>]+)>/)?.[1] || fromAddress : fromAddress}>`,
-    to: toEmail,
-    subject: 'Your Balmiki Lincoln College Voting OTP Code',
-    text: `Dear ${fullName},\n\nYour 6-digit verification code to cast your vote is: ${otp}\n\nThis code expires in 5 minutes and can only be used once. Do not share this code with anyone.\n\nBalmiki Lincoln College, Birtamode, Jhapa, Nepal`,
-    html: `
+  const subject = 'Your Balmiki Lincoln College Voting OTP Code';
+  const text = `Dear ${fullName || 'Student'},\n\nYour 6-digit verification code to cast your vote is: ${otp}\n\nThis code expires in 5 minutes and can only be used once. Do not share this code with anyone.\n\nBalmiki Lincoln College, Birtamode, Jhapa, Nepal`;
+  const html = `
       <div style="font-family:Arial,Helvetica,sans-serif;background:#FAF7F2;padding:24px;color:#2B1810;">
         <div style="max-width:460px;margin:0 auto;background:#FFFFFF;border:1px solid #EFE7DF;border-radius:14px;overflow:hidden;">
           <div style="background:#3A1F14;color:#FAF7F2;padding:18px 22px;">
@@ -639,8 +712,101 @@ async function sendRealOtpEmail(toEmail: string, fullName: string, otp: string):
           </div>
         </div>
       </div>
-    `,
+    `;
+  return { subject, text, html };
+}
+
+function toBase64Url(input: string): string {
+  return Buffer.from(input, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+async function sendOtpViaGmailApi(
+  gmailAccessToken: string,
+  toEmail: string,
+  fullName: string,
+  otp: string
+): Promise<{ ok: true } | { ok: false; status: number; error: string; expired?: boolean }> {
+  const cleanTo = sanitizeHeaderValue(toEmail);
+  if (!isValidEmailAddress(cleanTo)) {
+    return { ok: false, status: 400, error: 'Recipient email address is invalid.' };
+  }
+  const { subject, text, html } = buildOtpEmailContent(fullName, otp);
+  const boundary = `blc_${crypto.randomBytes(12).toString('hex')}`;
+  const encodedSubject = `=?UTF-8?B?${Buffer.from(sanitizeHeaderValue(subject), 'utf8').toString('base64')}?=`;
+
+  const mimeLines = [
+    `To: ${cleanTo}`,
+    `Subject: ${encodedSubject}`,
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    Buffer.from(text, 'utf8').toString('base64'),
+    '',
+    `--${boundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    Buffer.from(html, 'utf8').toString('base64'),
+    '',
+    `--${boundary}--`,
+    '',
+  ];
+
+  const raw = toBase64Url(mimeLines.join('\r\n'));
+
+  const resp = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${gmailAccessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ raw }),
   });
+
+  if (resp.ok) {
+    return { ok: true };
+  }
+
+  let googleMsg = '';
+  try {
+    const body = (await resp.json()) as { error?: { message?: string } };
+    googleMsg = body?.error?.message || '';
+  } catch {
+    googleMsg = '';
+  }
+
+  if (resp.status === 401) {
+    return {
+      ok: false,
+      status: 401,
+      expired: true,
+      error: 'Your Google Gmail session expired. Click Sign in with Google again to reconnect.',
+    };
+  }
+  if (resp.status === 403) {
+    return {
+      ok: false,
+      status: 403,
+      expired: true,
+      error:
+        'Gmail send permission was not granted. Click Sign in with Google again and allow sending emails.',
+    };
+  }
+  return {
+    ok: false,
+    status: 502,
+    error: googleMsg
+      ? `Gmail API error: ${googleMsg.slice(0, 180)}`
+      : 'Gmail API could not send the verification email. Please try again.',
+  };
 }
 
 function buildAdminOverview(username: string) {
@@ -653,6 +819,8 @@ function buildAdminOverview(username: string) {
     activityLog: state.activityLog,
     blocks: state.blocks,
     smtpConfigured: isSmtpConfigured(),
+    smtpStatus: getSafeSmtpStatus(),
+    envCredentialsManaged: Boolean(process.env.ADMIN_PASSWORD?.trim()),
     updatedAt: state.updatedAt,
   };
 }
@@ -842,30 +1010,152 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/auth/change-password', (req: Request, res: Response) => {
+  const handleUpdateAdminCredentials = (req: Request, res: Response) => {
     const admin = requireAdmin(req);
     if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
     if (process.env.ADMIN_PASSWORD?.trim()) {
       return res.status(400).json({
-        error: 'Admin password is controlled by ADMIN_PASSWORD in environment secrets.',
+        error: 'Admin credentials are controlled by ADMIN_USERNAME / ADMIN_PASSWORD in environment secrets.',
       });
     }
     if (!state.adminAccount) {
       return res.status(404).json({ error: 'Admin account not found.' });
     }
     const currentPassword = String(req.body?.currentPassword || '');
-    const newPassword = String(req.body?.newPassword || '');
     if (!verifyPassword(currentPassword, state.adminAccount.passwordHash)) {
       return res.status(401).json({ error: 'Current password is incorrect.' });
     }
-    if (newPassword.length < 8 || newPassword.length > 128) {
-      return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+
+    const rawNewUsername =
+      typeof req.body?.newUsername === 'string' ? req.body.newUsername.trim() : '';
+    const newPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    const usernameChanged =
+      rawNewUsername.length > 0 && rawNewUsername !== state.adminAccount.username;
+    const passwordChanged = newPassword.length > 0;
+
+    if (!usernameChanged && !passwordChanged) {
+      return res.status(400).json({
+        error: 'Enter a new admin ID or a new password to update.',
+      });
     }
-    state.adminAccount.passwordHash = hashPassword(newPassword);
+
+    if (usernameChanged) {
+      if (rawNewUsername.length < 3 || rawNewUsername.length > 64) {
+        return res.status(400).json({ error: 'Admin ID must be 3–64 characters.' });
+      }
+      if (!/^[a-zA-Z0-9._-]+$/.test(rawNewUsername)) {
+        return res.status(400).json({
+          error: 'Admin ID can only contain letters, numbers, dots, underscores, or hyphens.',
+        });
+      }
+      state.adminAccount.username = rawNewUsername;
+    }
+
+    if (passwordChanged) {
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        return res.status(400).json({ error: 'New password must be 8–128 characters.' });
+      }
+      state.adminAccount.passwordHash = hashPassword(newPassword);
+    }
+
     state.adminAccount.updatedAt = new Date().toISOString();
-    addActivity('Admin password updated');
+    addActivity(
+      usernameChanged && passwordChanged
+        ? `Admin ID & password updated (${state.adminAccount.username})`
+        : usernameChanged
+        ? `Admin ID updated to "${state.adminAccount.username}"`
+        : 'Admin password updated'
+    );
     saveState();
-    return res.json({ ok: true });
+    const token = signToken(
+      { kind: 'admin', username: state.adminAccount.username },
+      6 * 3600
+    );
+    return res.json({
+      ok: true,
+      token,
+      username: state.adminAccount.username,
+      overview: buildAdminOverview(state.adminAccount.username),
+    });
+  };
+
+  app.post('/api/admin/auth/change-credentials', handleUpdateAdminCredentials);
+  app.post('/api/admin/auth/change-password', handleUpdateAdminCredentials);
+
+  app.post('/api/admin/smtp/test', async (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+    const toEmail = String(req.body?.toEmail || '').trim().toLowerCase();
+    if (!isValidEmailAddress(toEmail)) {
+      return res.status(400).json({ error: 'Enter a valid email address to send the test OTP.' });
+    }
+    if (!isSmtpConfigured()) {
+      return res.status(400).json({
+        error:
+          'Live email is not configured yet. Add SMTP_USER (your Gmail), SMTP_PASS (16-char Google App Password), and optionally SMTP_HOST (smtp.gmail.com) in Settings → Secrets.',
+        smtpStatus: getSafeSmtpStatus(),
+      });
+    }
+    try {
+      const testCode = String(crypto.randomInt(100000, 1000000));
+      await sendRealOtpEmail(toEmail, 'Election Administrator (Test)', testCode);
+      addActivity(`Sent test OTP email to ${toEmail}`);
+      saveState();
+      return res.json({
+        ok: true,
+        message: `Test OTP email sent to ${toEmail}. Check your Inbox (and Spam/Junk).`,
+      });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      console.error('Admin SMTP test failed:', raw);
+      return res.status(502).json({ error: formatSmtpError(err) });
+    }
+  });
+
+  app.post('/api/admin/gmail/test', async (req: Request, res: Response) => {
+    const admin = requireAdmin(req);
+    if (!admin) return res.status(401).json({ error: 'Admin sign-in required.' });
+
+    const gmailAccessToken = String(req.headers['x-gmail-access-token'] || '').trim();
+    if (!gmailAccessToken || gmailAccessToken.length < 20) {
+      return res.status(401).json({
+        gmailAuthExpired: true,
+        error: 'Connect your Gmail account with Sign in with Google first.',
+      });
+    }
+
+    const toEmail = String(req.body?.toEmail || '').trim().toLowerCase();
+    if (!isValidEmailAddress(toEmail)) {
+      return res.status(400).json({ error: 'Enter a valid email address to send the test OTP.' });
+    }
+
+    try {
+      const testCode = String(crypto.randomInt(100000, 1000000));
+      const result = await sendOtpViaGmailApi(
+        gmailAccessToken,
+        toEmail,
+        'Election Administrator (Test)',
+        testCode
+      );
+      if (!result.ok) {
+        return res.status(result.status).json({
+          error: result.error,
+          gmailAuthExpired: Boolean(result.expired),
+        });
+      }
+      addActivity(`Sent test OTP via Gmail API to ${toEmail}`);
+      saveState();
+      return res.json({
+        ok: true,
+        message: `Test OTP email sent via Gmail to ${toEmail}. Check your Inbox (and Spam/Junk).`,
+      });
+    } catch {
+      return res.status(502).json({
+        error: 'Network error contacting Gmail API. Please try again.',
+      });
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1873,7 +2163,10 @@ async function startServer() {
     }
 
     const now = Date.now();
-    const last = otpLastSent.get(voter.id) || 0;
+    const gmailAccessToken = String(req.headers['x-gmail-access-token'] || '').trim();
+    const wantsRealSend = isSmtpConfigured() || gmailAccessToken.length >= 20;
+    const lastKey = wantsRealSend ? `${voter.id}:real` : voter.id;
+    const last = otpLastSent.get(lastKey) || 0;
     if (now - last < 10_000) {
       return res.status(429).json({ error: 'Please wait a few seconds before requesting another OTP.' });
     }
@@ -1888,7 +2181,7 @@ async function startServer() {
       attempts: 0,
       used: false,
     });
-    otpLastSent.set(voter.id, now);
+    otpLastSent.set(lastKey, now);
 
     // Mask email for UI (st•••@example.com)
     const [local, domain] = voter.email.split('@');
@@ -1907,8 +2200,30 @@ async function startServer() {
         const message = err instanceof Error ? err.message : String(err);
         console.error('SMTP dispatch failed:', message);
         return res.status(502).json({
-          error:
-            'Could not send OTP email with the current SMTP settings. Check SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, and SMTP_FROM (must be a valid email address) in Settings > Secrets.',
+          error: formatSmtpError(err),
+        });
+      }
+    }
+
+    // Real Gmail delivery via the connected Google account's short-lived access token
+    if (gmailAccessToken.length >= 20) {
+      try {
+        const sent = await sendOtpViaGmailApi(gmailAccessToken, voter.email, voter.fullName, otp);
+        if (!sent.ok) {
+          return res.status(sent.status).json({
+            error: sent.error,
+            gmailAuthExpired: Boolean(sent.expired),
+          });
+        }
+        return res.json({
+          challengeId,
+          maskedEmail,
+          deliveryMode: 'gmail_api',
+          expiresInSeconds: 300,
+        });
+      } catch {
+        return res.status(502).json({
+          error: 'Could not reach Gmail API right now. Please try again.',
         });
       }
     }
