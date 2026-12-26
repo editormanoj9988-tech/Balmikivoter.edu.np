@@ -550,13 +550,6 @@ function AppShell() {
       <footer className="bg-[#3A1F14] text-white py-5 px-6 text-sm mt-auto">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <p>Balmiki Lincoln College, Birtamode, Jhapa, Nepal. Established 2014.</p>
-          <button
-            type="button"
-            onClick={() => setRoute('ledger')}
-            className="text-white/80 hover:text-white underline text-xs self-start sm:self-auto"
-          >
-            Verify blockchain ledger
-          </button>
         </div>
       </footer>
     </div>
