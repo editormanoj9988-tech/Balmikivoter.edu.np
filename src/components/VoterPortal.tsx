@@ -10,26 +10,37 @@ import {
   User,
   Star,
   Vote,
+  Send,
+  Sparkles,
+  BarChart3,
 } from 'lucide-react';
 import type {
   ElectionConfig,
   EligibleRace,
+  PublicResultsSnapshot,
   SafeVoter,
   VoterSession,
   VoteReceipt,
 } from '../types';
 import { FaceScanner } from './FaceScanner';
 import { PWAInstallButton } from './PWAInstallButton';
+import { LiveResultsPanel } from './LiveResultsPanel';
 
 interface VoterPortalProps {
   session: VoterSession;
+  publicUpdateSignal?: string;
   onLogout: () => void;
   onVoteCast: () => Promise<void>;
 }
 
-type VoterStep = 'home' | 'face' | 'otp' | 'candidates' | 'confirm' | 'success';
+type VoterStep = 'home' | 'profile' | 'face' | 'otp' | 'candidates' | 'confirm' | 'success';
 
-export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps) {
+export function VoterPortal({
+  session,
+  publicUpdateSignal,
+  onLogout,
+  onVoteCast,
+}: VoterPortalProps) {
   const [step, setStep] = useState<VoterStep>('home');
   const [voter, setVoter] = useState<SafeVoter>(session.voter);
   const [election, setElection] = useState<ElectionConfig | null>(null);
@@ -58,6 +69,15 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
   const [castError, setCastError] = useState('');
   const [receipt, setReceipt] = useState<VoteReceipt | null>(null);
 
+  // Live poll results & AI results assistant inside voter profile
+  const [liveResults, setLiveResults] = useState<PublicResultsSnapshot | null>(null);
+  const [resultsLoading, setResultsLoading] = useState(false);
+  const [aiQuestion, setAiQuestion] = useState('');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiHistory, setAiHistory] = useState<
+    Array<{ q: string; a: string; isError?: boolean }>
+  >([]);
+
   const loadRaces = useCallback(async () => {
     const resp = await fetch('/api/voter/races', {
       headers: { Authorization: `Bearer ${session.token}` },
@@ -69,9 +89,63 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
     setRaces(data.races || []);
   }, [session.token]);
 
+  const loadLiveResults = useCallback(async () => {
+    setResultsLoading(true);
+    try {
+      const resp = await fetch('/api/voter/results', {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      if (!resp.ok) return;
+      setLiveResults((await resp.json()) as PublicResultsSnapshot);
+    } catch {
+      // Transient retry on next refresh/SSE tick
+    } finally {
+      setResultsLoading(false);
+    }
+  }, [session.token]);
+
   useEffect(() => {
     void loadRaces();
   }, [loadRaces]);
+
+  useEffect(() => {
+    if (step === 'profile') {
+      void loadLiveResults();
+    }
+  }, [step, publicUpdateSignal, loadLiveResults]);
+
+  const askVoterAi = async (rawQuestion: string) => {
+    const q = rawQuestion.trim();
+    if (!q || aiBusy) return;
+    setAiBusy(true);
+    setAiQuestion('');
+    try {
+      const resp = await fetch('/api/voter/results-assistant', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({ question: q }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setAiHistory((prev) => [
+          ...prev,
+          { q, a: data.error || 'Could not reach the results assistant.', isError: true },
+        ]);
+        return;
+      }
+      setAiHistory((prev) => [...prev, { q, a: data.answer }]);
+    } catch {
+      setAiHistory((prev) => [
+        ...prev,
+        { q, a: 'Network error contacting the results assistant.', isError: true },
+      ]);
+    } finally {
+      setAiBusy(false);
+    }
+  };
 
   // Real-time countdown anchored to wall clock so switching to Gmail never drifts
   useEffect(() => {
@@ -250,8 +324,36 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
             </span>
           </button>
 
-          <div className="flex items-center gap-4">
-            <PWAInstallButton />
+          <div className="flex items-center gap-2 sm:gap-4">
+            <nav className="flex items-center gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                onClick={() => setStep('home')}
+                className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors ${
+                  step !== 'profile'
+                    ? 'bg-[#3A1F14] text-white'
+                    : 'text-[#4D3B32] hover:bg-[#FAF7F2]'
+                }`}
+              >
+                Vote
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep('profile')}
+                className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-colors ${
+                  step === 'profile'
+                    ? 'bg-[#3A1F14] text-white'
+                    : 'text-[#4D3B32] hover:bg-[#FAF7F2]'
+                }`}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Profile &amp; Results</span>
+                <span className="sm:hidden">Profile</span>
+              </button>
+            </nav>
+            <div className="hidden md:block">
+              <PWAInstallButton />
+            </div>
             <button
               type="button"
               onClick={onLogout}
@@ -297,6 +399,161 @@ export function VoterPortal({ session, onLogout, onVoteCast }: VoterPortalProps)
                 </div>
               ))}
             </div>
+
+            <div className="blc-card p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <h2 className="text-base font-bold text-[#2B1810]">
+                  Live poll results &amp; AI assistant
+                </h2>
+                <p className="text-xs text-[#5C463B]">
+                  View live vote counts and ask the AI assistant inside your voter profile.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStep('profile')}
+                className="blc-btn-outline px-5 py-2.5 text-sm inline-flex items-center gap-2"
+              >
+                <BarChart3 className="w-4 h-4 text-[#9A422D]" />
+                Open Profile &amp; Results
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Voter Profile: Details, Live Poll Results & AI Results Assistant */}
+        {step === 'profile' && (
+          <div className="space-y-7">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h1 className="text-3xl sm:text-4xl font-bold text-[#2B1810] tracking-tight">
+                  Voter profile
+                </h1>
+                <p className="text-sm text-[#4D3B32] mt-1">
+                  Your account summary, live poll results, and AI results assistant.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStep('home')}
+                className="blc-btn-outline px-4 py-2 text-sm inline-flex items-center gap-1.5"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to voting
+              </button>
+            </div>
+
+            {/* Profile Summary Card */}
+            <section className="blc-card p-6 grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div>
+                <p className="text-xs text-[#6B5A50]">Full name</p>
+                <p className="text-sm font-bold text-[#2B1810] mt-1">{voter.fullName}</p>
+              </div>
+              <div>
+                <p className="text-xs text-[#6B5A50]">Student ID</p>
+                <p className="text-sm font-mono font-semibold text-[#2B1810] mt-1">
+                  {voter.studentId}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-[#6B5A50]">Faculty &amp; semester</p>
+                <p className="text-sm font-semibold text-[#2B1810] mt-1">
+                  {voter.faculty}, semester {voter.semester}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-[#6B5A50]">Voting status</p>
+                <p className="text-sm font-semibold text-[#2C6E49] mt-1 tabular-nums">
+                  {races.filter((r) => r.voted).length} / {races.length} positions voted
+                </p>
+              </div>
+            </section>
+
+            {/* Live Poll Results */}
+            <LiveResultsPanel
+              results={liveResults}
+              loading={resultsLoading}
+              onRefresh={() => void loadLiveResults()}
+              defaultFaculty={voter.faculty}
+            />
+
+            {/* AI Results Assistant */}
+            <section className="blc-card p-6 sm:p-7 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-xl font-bold text-[#2B1810] flex items-center gap-2">
+                    <Sparkles className="w-5 h-5 text-[#9A422D]" />
+                    AI results assistant
+                  </h2>
+                  <p className="text-xs text-[#5C463B] mt-0.5">
+                    Ask about leading candidates, vote counts, or turnout. No personal data or credentials are ever shared.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {[
+                  'Who is leading overall?',
+                  `What are the latest ${voter.faculty} results?`,
+                  'What is the current turnout?',
+                ].map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    disabled={aiBusy}
+                    onClick={() => void askVoterAi(prompt)}
+                    className="text-xs font-medium px-3 py-1.5 rounded-full bg-[#FAF7F2] border border-[#E7DDD2] text-[#4D3B32] hover:border-[#9A422D] hover:text-[#9A422D] transition-colors disabled:opacity-50"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+
+              {aiHistory.length > 0 && (
+                <div className="space-y-3 max-h-80 overflow-y-auto pr-1">
+                  {aiHistory.map((item, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-xl bg-[#FAF7F2] border border-[#EFE7DF] p-4 space-y-2"
+                    >
+                      <p className="text-xs font-semibold text-[#6B5A50]">Q: {item.q}</p>
+                      <p
+                        className={`text-sm leading-relaxed ${
+                          item.isError ? 'text-[#7F1D1D]' : 'text-[#2B1810]'
+                        }`}
+                      >
+                        {item.a}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void askVoterAi(aiQuestion);
+                }}
+                className="flex flex-col sm:flex-row gap-2.5"
+              >
+                <input
+                  type="text"
+                  value={aiQuestion}
+                  onChange={(e) => setAiQuestion(e.target.value)}
+                  maxLength={400}
+                  placeholder="Ask a question about live poll results…"
+                  className="blc-input flex-1"
+                />
+                <button
+                  type="submit"
+                  disabled={aiBusy || !aiQuestion.trim()}
+                  className="blc-btn-primary px-5 py-2.5 text-sm inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-50"
+                >
+                  <Send className="w-4 h-4" />
+                  {aiBusy ? 'Asking…' : 'Ask AI'}
+                </button>
+              </form>
+            </section>
           </div>
         )}
 

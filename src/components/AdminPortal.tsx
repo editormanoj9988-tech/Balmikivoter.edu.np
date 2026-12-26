@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Copy, Download, Printer, X } from 'lucide-react';
+import { Copy, Download, Eye, EyeOff, Printer, X } from 'lucide-react';
 import {
   FACULTIES,
   FACULTY_MAX_SEMESTER,
@@ -12,7 +12,6 @@ import {
   type PositionType,
   type SafeVoter,
 } from '../types';
-import { BlockchainExplorer } from './BlockchainExplorer';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import {
   clearCachedGmailToken,
@@ -21,6 +20,10 @@ import {
   getCachedGmailToken,
   subscribeGmailAuth,
 } from '../lib/gmailAuth';
+import {
+  getCloudDatabaseInfo,
+  syncOverviewToFirestore,
+} from '../lib/firestoreSync';
 
 interface AdminPortalProps {
   adminToken: string;
@@ -90,7 +93,6 @@ export function AdminPortal({
   publicUpdateSignal,
   onLogout,
   onCredentialsUpdated,
-  onServerVerify,
 }: AdminPortalProps) {
   const [section, setSection] = useState<AdminSection>('dashboard');
   const [overview, setOverview] = useState<AdminOverviewData>(initialOverview);
@@ -144,12 +146,18 @@ export function AdminPortal({
   const [curPw, setCurPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
+  const [showCredPw, setShowCredPw] = useState(false);
+  const [credBusy, setCredBusy] = useState(false);
   const [testOtpEmail, setTestOtpEmail] = useState('');
   const [testOtpBusy, setTestOtpBusy] = useState(false);
   const [gmailConnected, setGmailConnected] = useState(Boolean(getCachedGmailToken()));
   const [gmailEmail, setGmailEmail] = useState('');
   const [gmailBusy, setGmailBusy] = useState(false);
   const [confirmGmailSendTo, setConfirmGmailSendTo] = useState<string | null>(null);
+
+  // Silent background Firestore cloud sync state
+  const cloudDbInfo = useMemo(() => getCloudDatabaseInfo(), []);
+  const lastSyncedVersionRef = useRef<string>('');
 
   useEffect(() => {
     return subscribeGmailAuth((state) => {
@@ -546,31 +554,39 @@ export function AdminPortal({
       showMsg('err', 'New password and confirm password do not match.');
       return;
     }
-    const resp = await fetch('/api/admin/auth/change-credentials', {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        currentPassword: curPw,
-        newUsername: newAdminId.trim(),
-        newPassword: newPw,
-      }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) {
-      showMsg('err', data.error || 'Could not update admin ID or password.');
-      return;
+    setCredBusy(true);
+    try {
+      const resp = await fetch('/api/admin/auth/change-credentials', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          currentPassword: curPw,
+          newUsername: newAdminId.trim(),
+          newPassword: newPw,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showMsg('err', data.error || 'Could not update admin ID or password.');
+        return;
+      }
+      if (data.overview) {
+        setOverview(data.overview);
+        setNewAdminId(data.overview.adminUsername);
+      }
+      if (data.token && data.overview && onCredentialsUpdated) {
+        onCredentialsUpdated(data.token, data.overview);
+      }
+      setCurPw('');
+      setNewPw('');
+      setConfirmPw('');
+      setShowCredPw(false);
+      showMsg('ok', `Admin login updated (ID: ${data.username || newAdminId.trim()}).`);
+    } catch {
+      showMsg('err', 'Network error while updating login details.');
+    } finally {
+      setCredBusy(false);
     }
-    if (data.overview) {
-      setOverview(data.overview);
-      setNewAdminId(data.overview.adminUsername);
-    }
-    if (data.token && data.overview && onCredentialsUpdated) {
-      onCredentialsUpdated(data.token, data.overview);
-    }
-    setCurPw('');
-    setNewPw('');
-    setConfirmPw('');
-    showMsg('ok', `Admin login updated (ID: ${data.username || newAdminId.trim()}).`);
   };
 
   const handleConnectGmail = async () => {
@@ -580,13 +596,29 @@ export function AdminPortal({
       setGmailConnected(true);
       setGmailEmail(email);
       if (!testOtpEmail) setTestOtpEmail(email);
-      showMsg('ok', `Gmail connected (${email}). You can now send real OTP emails.`);
+      showMsg('ok', `Google connected (${email}). Real OTP emails and Firestore cloud sync are ready.`);
     } catch {
       showMsg('err', 'Google sign-in was cancelled or blocked. Allow pop-ups and try again.');
     } finally {
       setGmailBusy(false);
     }
   };
+
+  // Silent debounced background sync to Firestore whenever overview updates while Google admin is connected
+  useEffect(() => {
+    if (!cloudDbInfo.configured || !gmailConnected) return;
+    if (!overview.updatedAt || lastSyncedVersionRef.current === overview.updatedAt) return;
+    const timer = window.setTimeout(() => {
+      void syncOverviewToFirestore(overview)
+        .then(() => {
+          lastSyncedVersionRef.current = overview.updatedAt;
+        })
+        .catch(() => {
+          // Silent background sync retry on next overview update
+        });
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [cloudDbInfo.configured, gmailConnected, overview]);
 
   const handleSendTestOtp = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1672,101 +1704,105 @@ export function AdminPortal({
                 )}
               </div>
 
-              {overview.envCredentialsManaged ? (
-                <div className="blc-card p-6 space-y-3">
-                  <h2 className="text-lg font-bold text-[#2B1810]">Change Admin ID &amp; password</h2>
-                  <p className="text-sm text-[#4D3B32] leading-relaxed">
-                    Your admin login is currently managed by <span className="font-mono font-medium">ADMIN_USERNAME</span>{' '}
-                    and <span className="font-mono font-medium">ADMIN_PASSWORD</span> in <strong>Settings → Secrets</strong>.
-                  </p>
-                  <p className="text-xs text-[#5C463B] bg-[#FAF7F2] border border-[#E7DDD2] rounded-xl p-3.5 leading-relaxed">
-                    To change your ID or password directly in <strong>Settings → Secrets</strong>, update those two
-                    values and restart. If you remove <span className="font-mono">ADMIN_PASSWORD</span> from Secrets,
-                    you can change both your Admin ID and password right here in this panel.
-                  </p>
-                </div>
-              ) : (
-                <form
-                  onSubmit={(e) => void handleChangeAdminCredentials(e)}
-                  className="blc-card p-6 space-y-4"
-                >
+              <form
+                onSubmit={(e) => void handleChangeAdminCredentials(e)}
+                className="blc-card p-6 space-y-4"
+              >
+                <div className="flex items-start justify-between gap-4">
                   <div>
                     <h2 className="text-lg font-bold text-[#2B1810]">Change Admin ID &amp; password</h2>
                     <p className="text-xs text-[#5C463B] mt-0.5">
-                      Update your login ID, password, or both. Enter your current password to confirm.
+                      Update your login ID, password, or both.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCredPw((s) => !s)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#6B5A50] hover:text-[#2B1810] shrink-0 pt-0.5"
+                  >
+                    {showCredPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    {showCredPw ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#5C463B] mb-1">
+                    Current password
+                  </label>
+                  <input
+                    type={showCredPw ? 'text' : 'password'}
+                    required
+                    value={curPw}
+                    onChange={(e) => setCurPw(e.target.value)}
+                    placeholder="Enter current password"
+                    autoComplete="current-password"
+                    className="blc-input"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#5C463B] mb-1">
+                    Admin ID
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={64}
+                    value={newAdminId}
+                    onChange={(e) => setNewAdminId(e.target.value)}
+                    placeholder="Enter new Admin ID"
+                    autoComplete="username"
+                    className="blc-input"
+                  />
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-[#5C463B] mb-1">
-                      Current password
+                      New password <span className="text-[#8A766B]">(optional)</span>
                     </label>
                     <input
-                      type="password"
-                      required
-                      value={curPw}
-                      onChange={(e) => setCurPw(e.target.value)}
-                      placeholder="Enter current password"
-                      autoComplete="current-password"
-                      className="blc-input"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#5C463B] mb-1">
-                      Admin ID (username)
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={3}
-                      maxLength={64}
-                      value={newAdminId}
-                      onChange={(e) => setNewAdminId(e.target.value)}
-                      placeholder="Admin ID (3–64 chars)"
-                      autoComplete="username"
-                      className="blc-input"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#5C463B] mb-1">
-                      New password <span className="text-[#8A766B]">(optional, min 8 chars)</span>
-                    </label>
-                    <input
-                      type="password"
+                      type={showCredPw ? 'text' : 'password'}
                       minLength={8}
                       maxLength={128}
                       value={newPw}
                       onChange={(e) => setNewPw(e.target.value)}
-                      placeholder="Leave blank to keep current password"
+                      placeholder="Min 8 characters"
                       autoComplete="new-password"
                       className="blc-input"
                     />
                   </div>
-                  {newPw.length > 0 && (
-                    <div>
-                      <label className="block text-xs font-medium text-[#5C463B] mb-1">
-                        Confirm new password
-                      </label>
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        maxLength={128}
-                        value={confirmPw}
-                        onChange={(e) => setConfirmPw(e.target.value)}
-                        placeholder="Re-enter new password"
-                        autoComplete="new-password"
-                        className="blc-input"
-                      />
-                    </div>
-                  )}
-                  <button type="submit" className="blc-btn-primary px-5 py-2.5 text-sm">
-                    Save login details
-                  </button>
-                </form>
-              )}
-            </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#5C463B] mb-1">
+                      Confirm password
+                    </label>
+                    <input
+                      type={showCredPw ? 'text' : 'password'}
+                      required={newPw.length > 0}
+                      disabled={newPw.length === 0}
+                      minLength={8}
+                      maxLength={128}
+                      value={confirmPw}
+                      onChange={(e) => setConfirmPw(e.target.value)}
+                      placeholder="Repeat new password"
+                      autoComplete="new-password"
+                      className="blc-input disabled:opacity-50"
+                    />
+                  </div>
+                </div>
 
-            <BlockchainExplorer blocks={overview.blocks} onServerVerify={onServerVerify} />
+                <div className="pt-1">
+                  <button
+                    type="submit"
+                    disabled={credBusy}
+                    className="blc-btn-primary px-5 py-2.5 text-sm disabled:opacity-60"
+                  >
+                    {credBusy ? 'Saving...' : 'Save changes'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
         )}
       </main>

@@ -13,6 +13,7 @@ import { BlockchainExplorer } from './components/BlockchainExplorer';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { SplashIntro } from './components/SplashIntro';
+import { HelpDeskAssistant } from './components/HelpDeskAssistant';
 
 type Route = 'home' | 'voter_login' | 'admin_login' | 'voter_app' | 'admin_app' | 'ledger';
 
@@ -171,6 +172,7 @@ function AppShell() {
     return (
       <VoterPortal
         session={voterSession}
+        publicUpdateSignal={publicState?.updatedAt || ''}
         onLogout={() => {
           setVoterSession(null);
           setRoute('home');
@@ -303,6 +305,7 @@ function AppShell() {
             </button>
           </div>
         </div>
+        <HelpDeskAssistant />
       </div>
     );
   }
@@ -419,6 +422,7 @@ function AppShell() {
             </button>
           </div>
         </div>
+        <HelpDeskAssistant />
       </div>
     );
   }
@@ -552,6 +556,7 @@ function AppShell() {
           <p>Balmiki Lincoln College, Birtamode, Jhapa, Nepal. Established 2014.</p>
         </div>
       </footer>
+      <HelpDeskAssistant />
     </div>
   );
 }

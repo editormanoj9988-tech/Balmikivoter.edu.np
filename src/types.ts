@@ -114,6 +114,40 @@ export interface PublicElectionState {
   updatedAt: string;
 }
 
+export interface PublicCandidateResult {
+  name: string;
+  party?: string;
+  votes: number;
+  percentage: number;
+}
+
+export interface PublicRaceResult {
+  raceKey: string;
+  title: string;
+  faculty: Faculty;
+  positionType: PositionType;
+  semester: number | null;
+  totalVotes: number;
+  candidates: PublicCandidateResult[];
+}
+
+export interface PublicResultsSnapshot {
+  election: {
+    name: string;
+    status: 'draft' | 'open' | 'closed';
+    startsAt: string;
+    endsAt: string;
+  };
+  totalRegisteredVoters: number;
+  uniqueVotersVoted: number;
+  totalBallotsCast: number;
+  turnoutPercent: number;
+  registeredByFaculty: Record<Faculty, number>;
+  ballotsByFaculty: Record<Faculty, number>;
+  races: PublicRaceResult[];
+  updatedAt: string;
+}
+
 export interface AdminOverviewData {
   adminUsername: string;
   election: ElectionConfig;

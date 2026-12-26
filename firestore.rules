@@ -2,7 +2,7 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Default deny safety net
+    // Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
     }
@@ -46,11 +46,7 @@ service cloud.firestore {
     }
 
     function isValidFaculty(f) {
-      return f is string && f in ['BSc.CSIT', 'BCA', 'BBA', 'BIM', 'BBS', 'B.Ed', 'All Faculties'];
-    }
-
-    function isValidStudentFaculty(f) {
-      return f is string && f in ['BSc.CSIT', 'BCA', 'BBA', 'BIM', 'BBS', 'B.Ed'];
+      return f is string && f in ['BIT', 'BBA', 'BHM'];
     }
 
     function isHex64(s) {
@@ -69,59 +65,77 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    function isValidPoll(data) {
+    function isValidElectionState(data) {
       return data.keys().hasAll([
-          'title', 'faculty', 'position', 'description', 'status',
-          'startDate', 'endDate', 'candidates', 'totalVotes',
-          'createdBy', 'createdAt', 'updatedAt'
+          'name', 'status', 'startsAt', 'endsAt',
+          'totalVoters', 'totalCandidates', 'totalBlocks',
+          'sourceUpdatedAt', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'title', 'faculty', 'position', 'description', 'status',
-          'startDate', 'endDate', 'candidates', 'totalVotes',
-          'createdBy', 'createdAt', 'updatedAt'
+          'name', 'status', 'startsAt', 'endsAt',
+          'totalVoters', 'totalCandidates', 'totalBlocks',
+          'sourceUpdatedAt', 'createdBy', 'createdAt', 'updatedAt'
         ])
-        && data.title is string && data.title.size() >= 3 && data.title.size() <= 120
-        && isValidFaculty(data.faculty)
-        && data.position is string && data.position.size() >= 2 && data.position.size() <= 80
-        && data.description is string && data.description.size() <= 500
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
         && data.status in ['draft', 'open', 'closed']
-        && data.startDate is string && data.startDate.size() <= 40
-        && data.endDate is string && data.endDate.size() <= 40
-        && data.candidates is list && data.candidates.size() <= 10
-        && (data.candidates.size() == 0 || data.candidates[0] is map)
-        && data.totalVotes is int && data.totalVotes >= 0 && data.totalVotes <= 100000
+        && data.startsAt is string && data.startsAt.size() <= 64
+        && data.endsAt is string && data.endsAt.size() <= 64
+        && data.totalVoters is int && data.totalVoters >= 0 && data.totalVoters <= 100000
+        && data.totalCandidates is int && data.totalCandidates >= 0 && data.totalCandidates <= 5000
+        && data.totalBlocks is int && data.totalBlocks >= 0 && data.totalBlocks <= 1000000
+        && data.sourceUpdatedAt is string && data.sourceUpdatedAt.size() <= 64
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidVoter(data) {
+    function isValidVoterRecord(data) {
       return data.keys().hasAll([
-          'voterCode', 'fullName', 'collegeEmail', 'faculty', 'rollNo',
-          'semester', 'passwordHash', 'status', 'faceEnrolled',
-          'faceDescriptorHash', 'votedPollIds', 'ownerUid',
+          'studentId', 'fullName', 'email', 'faculty', 'semester',
+          'status', 'faceEnrolled', 'faceDescriptorHash', 'votedRaceKeys',
           'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'voterCode', 'fullName', 'collegeEmail', 'faculty', 'rollNo',
-          'semester', 'passwordHash', 'status', 'faceEnrolled',
-          'faceDescriptorHash', 'votedPollIds', 'ownerUid',
+          'studentId', 'fullName', 'email', 'faculty', 'semester',
+          'status', 'faceEnrolled', 'faceDescriptorHash', 'votedRaceKeys',
           'createdBy', 'createdAt', 'updatedAt'
         ])
-        && data.voterCode is string && data.voterCode.size() >= 4 && data.voterCode.size() <= 32
-        && data.voterCode.matches('^[A-Z0-9\\-]+$')
-        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
-        && data.collegeEmail is string && data.collegeEmail.size() >= 5 && data.collegeEmail.size() <= 160
-        && isValidStudentFaculty(data.faculty)
-        && data.rollNo is string && data.rollNo.size() >= 1 && data.rollNo.size() <= 32
-        && data.semester is string && data.semester.size() >= 1 && data.semester.size() <= 24
-        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 256
-        && data.status in ['active', 'suspended']
+        && data.studentId is string && data.studentId.size() >= 3 && data.studentId.size() <= 40
+        && data.studentId.matches('^[A-Za-z0-9_\\-]+$')
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 160
+        && isValidFaculty(data.faculty)
+        && data.semester is int && data.semester >= 1 && data.semester <= 8
+        && data.status in ['verified', 'pending', 'deactivated']
         && data.faceEnrolled is bool
         && data.faceDescriptorHash is string && data.faceDescriptorHash.size() <= 128
-        && data.votedPollIds is list && data.votedPollIds.size() <= 20
-        && (data.votedPollIds.size() == 0 || data.votedPollIds[0] is string)
-        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && data.votedRaceKeys is list && data.votedRaceKeys.size() <= 20
+        && (data.votedRaceKeys.size() == 0 || data.votedRaceKeys[0] is string)
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCandidate(data) {
+      return data.keys().hasAll([
+          'name', 'faculty', 'positionType', 'semester',
+          'party', 'slogan', 'votes', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'faculty', 'positionType', 'semester',
+          'party', 'slogan', 'votes', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && isValidFaculty(data.faculty)
+        && data.positionType in [
+          'Class representative',
+          'Faculty representative, boy',
+          'Faculty representative, girl'
+        ]
+        && data.semester is int && data.semester >= 0 && data.semester <= 8
+        && data.party is string && data.party.size() <= 80
+        && data.slogan is string && data.slogan.size() <= 240
+        && data.votes is int && data.votes >= 0 && data.votes <= 100000
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -129,24 +143,35 @@ service cloud.firestore {
 
     function isValidBlock(data) {
       return data.keys().hasAll([
-          'index', 'timestampIso', 'pollId', 'faculty', 'candidateId',
-          'voterCommitment', 'previousHash', 'nonce', 'hash',
+          'index', 'timestampIso', 'raceKey', 'faculty', 'positionType',
+          'candidateId', 'voterCommitment', 'previousHash', 'nonce', 'hash',
           'createdBy', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'index', 'timestampIso', 'pollId', 'faculty', 'candidateId',
-          'voterCommitment', 'previousHash', 'nonce', 'hash',
+          'index', 'timestampIso', 'raceKey', 'faculty', 'positionType',
+          'candidateId', 'voterCommitment', 'previousHash', 'nonce', 'hash',
           'createdBy', 'createdAt'
         ])
         && data.index is int && data.index >= 0 && data.index <= 1000000
-        && data.timestampIso is string && data.timestampIso.size() >= 10 && data.timestampIso.size() <= 40
-        && isValidId(data.pollId)
+        && data.timestampIso is string && data.timestampIso.size() >= 10 && data.timestampIso.size() <= 64
+        && data.raceKey is string && data.raceKey.size() >= 1 && data.raceKey.size() <= 128
         && data.faculty is string && data.faculty.size() >= 2 && data.faculty.size() <= 40
-        && data.candidateId is string && data.candidateId.size() >= 1 && data.candidateId.size() <= 64
+        && data.positionType is string && data.positionType.size() >= 2 && data.positionType.size() <= 64
+        && data.candidateId is string && data.candidateId.size() >= 1 && data.candidateId.size() <= 128
         && data.voterCommitment is string && data.voterCommitment.size() >= 16 && data.voterCommitment.size() <= 128
         && isHex64(data.previousHash)
         && data.nonce is int && data.nonce >= 0 && data.nonce <= 100000000
         && isHex64(data.hash)
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['time', 'timestampIso', 'action', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['time', 'timestampIso', 'action', 'createdBy', 'createdAt'])
+        && data.time is string && data.time.size() >= 1 && data.time.size() <= 16
+        && data.timestampIso is string && data.timestampIso.size() >= 10 && data.timestampIso.size() <= 64
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 320
         && isValidId(data.createdBy)
         && data.createdAt is timestamp;
     }
@@ -167,58 +192,48 @@ service cloud.firestore {
     }
 
     // ------------------------------------------------------------------
-    // /polls/{pollId}
-    // Public institutional ballots (zero PII); draft polls restricted to admins
+    // /elections/{electionId}
+    // Public institutional election status (zero PII); writes admin-only
     // ------------------------------------------------------------------
-    match /polls/{pollId} {
-      allow get: if isValidId(pollId) && (existing().status in ['open', 'closed'] || isAdmin());
+    match /elections/{electionId} {
+      allow get: if isValidId(electionId) && (existing().status in ['open', 'closed'] || isAdmin());
       allow list: if resource.data.status in ['open', 'closed'] || isAdmin();
 
       allow create: if isVerifiedUser()
-        && isValidId(pollId)
-        && isValidPoll(incoming())
+        && isValidId(electionId)
+        && isValidElectionState(incoming())
         && isAdmin()
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isVerifiedUser()
-        && isValidId(pollId)
-        && isValidPoll(incoming())
+        && isValidId(electionId)
+        && isValidElectionState(incoming())
+        && isAdmin()
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'title', 'faculty', 'position', 'description', 'status',
-            'startDate', 'endDate', 'candidates', 'totalVotes', 'updatedAt'
-          ])
-        );
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'status', 'startsAt', 'endsAt',
+          'totalVoters', 'totalCandidates', 'totalBlocks',
+          'sourceUpdatedAt', 'updatedAt'
+        ]);
 
-      allow delete: if isValidId(pollId) && isAdmin();
+      allow delete: if isValidId(electionId) && isChiefAdmin();
     }
 
     // ------------------------------------------------------------------
     // /voters/{voterId}
-    // Strictly PII-isolated: only Admin or matched verified student owner
+    // Strictly PII-isolated: verified admins only (zero blanket reads)
     // ------------------------------------------------------------------
     match /voters/{voterId} {
-      allow get: if isValidId(voterId) && (
-        isAdmin() || (
-          isVerifiedUser() && (
-            existing().ownerUid == request.auth.uid ||
-            existing().collegeEmail == request.auth.token.email
-          )
-        )
-      );
-
-      allow list: if isAdmin() || (
-        isVerifiedUser() && resource.data.collegeEmail == request.auth.token.email
-      );
+      allow get: if isValidId(voterId) && isAdmin();
+      allow list: if isAdmin() && resource.data.semester >= 1;
 
       allow create: if isVerifiedUser()
         && isValidId(voterId)
-        && isValidVoter(incoming())
+        && isValidVoterRecord(incoming())
         && isAdmin()
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
@@ -226,31 +241,54 @@ service cloud.firestore {
 
       allow update: if isVerifiedUser()
         && isValidId(voterId)
-        && isValidVoter(incoming())
+        && isValidVoterRecord(incoming())
+        && isAdmin()
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'voterCode', 'fullName', 'collegeEmail', 'faculty', 'rollNo',
-            'semester', 'passwordHash', 'status', 'faceEnrolled',
-            'faceDescriptorHash', 'votedPollIds', 'ownerUid', 'updatedAt'
-          ])) ||
-          (
-            (existing().ownerUid == request.auth.uid || existing().collegeEmail == request.auth.token.email)
-            && existing().status == 'active'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'faceEnrolled', 'faceDescriptorHash', 'votedPollIds', 'ownerUid', 'updatedAt'
-            ])
-          )
-        );
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'studentId', 'fullName', 'email', 'faculty', 'semester',
+          'status', 'faceEnrolled', 'faceDescriptorHash', 'votedRaceKeys',
+          'updatedAt'
+        ]);
 
       allow delete: if isValidId(voterId) && isAdmin();
     }
 
     // ------------------------------------------------------------------
+    // /candidates/{candidateId}
+    // Institutional ballot candidates (zero PII, zero base64 blobs)
+    // ------------------------------------------------------------------
+    match /candidates/{candidateId} {
+      allow get: if isValidId(candidateId) && isAdmin();
+      allow list: if isAdmin() && resource.data.votes >= 0;
+
+      allow create: if isVerifiedUser()
+        && isValidId(candidateId)
+        && isValidCandidate(incoming())
+        && isAdmin()
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(candidateId)
+        && isValidCandidate(incoming())
+        && isAdmin()
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'faculty', 'positionType', 'semester',
+          'party', 'slogan', 'votes', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(candidateId) && isAdmin();
+    }
+
+    // ------------------------------------------------------------------
     // /blockchain/{blockId}
-    // Public, append-only immutable SHA-256 ledger (zero PII)
+    // Append-only immutable SHA-256 ledger (zero PII, never editable)
     // ------------------------------------------------------------------
     match /blockchain/{blockId} {
       allow get: if isValidId(blockId);
@@ -261,13 +299,28 @@ service cloud.firestore {
         && isValidBlock(incoming())
         && isAdmin()
         && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time
-        && (
-          incoming().pollId == 'GENESIS' ||
-          exists(/databases/$(database)/documents/polls/$(incoming().pollId))
-        );
+        && incoming().createdAt == request.time;
 
       // Immutable ledger: blocks can never be modified or deleted
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // /activityLogs/{logId}
+    // Append-only immutable audit log (admin read-only, never editable)
+    // ------------------------------------------------------------------
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin() && resource.data.time != '';
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidActivityLog(incoming())
+        && isAdmin()
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time;
+
       allow update: if false;
       allow delete: if false;
     }
